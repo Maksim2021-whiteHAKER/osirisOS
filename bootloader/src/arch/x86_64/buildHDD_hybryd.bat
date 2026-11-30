@@ -50,6 +50,7 @@ i686-elf-gcc -c "%SRC_DIR%\core\idt.c" -o "%BUILD_DIR%\idt.o" %CFLAGS%
 i686-elf-gcc -c "%SRC_DIR%\core\timer.c" -o "%BUILD_DIR%\timer.o" %CFLAGS%
 i686-elf-gcc -c "%SRC_DIR%\core\ata.c" -o "%BUILD_DIR%\ata.o" %CFLAGS%
 i686-elf-gcc -c "%SRC_DIR%\core\ofs.c" -o "%BUILD_DIR%\ofs.o" %CFLAGS%
+i686-elf-gcc -c "%SRC_DIR%\core\paging.c" -o "%BUILD_DIR%\paging.o" %CFLAGS%
 if errorlevel 1 (echo [ERROR] C compilation failed! & goto error)
 
 nasm -f elf32 "%SRC_DIR%\boot\core_start.asm" -o "%BUILD_DIR%\start.o"
@@ -58,7 +59,7 @@ if errorlevel 1 (echo [ERROR] Assembly of core_start.asm failed! & goto error)
 nasm -f elf32 "%SRC_DIR%\core\interrupts.asm" -o "%BUILD_DIR%\interrupts.o"
 if errorlevel 1 (echo [ERROR] Assembly of interrupts.asm failed! & goto error)
 
-i686-elf-ld -T "%SRC_DIR%\linker.ld" -o "%BUILD_DIR%\kernel.elf" "%BUILD_DIR%\start.o" "%BUILD_DIR%\main.o" "%BUILD_DIR%\shell.o" "%BUILD_DIR%\console.o" "%BUILD_DIR%\keyboard.o" "%BUILD_DIR%\idt.o" "%BUILD_DIR%\timer.o" "%BUILD_DIR%\ata.o" "%BUILD_DIR%\ofs.o" "%BUILD_DIR%\interrupts.o"
+i686-elf-ld -T "%SRC_DIR%\linker.ld" -o "%BUILD_DIR%\kernel.elf" "%BUILD_DIR%\start.o" "%BUILD_DIR%\main.o" "%BUILD_DIR%\shell.o" "%BUILD_DIR%\console.o" "%BUILD_DIR%\keyboard.o" "%BUILD_DIR%\idt.o" "%BUILD_DIR%\timer.o" "%BUILD_DIR%\ata.o" "%BUILD_DIR%\ofs.o" "%BUILD_DIR%\paging.o" "%BUILD_DIR%\interrupts.o"
 
 if errorlevel 1 (echo [ERROR] Linking failed! & goto error)
 

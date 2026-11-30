@@ -1,0 +1,81 @@
+name: build
+
+# Сборка osirisOS на Linux (эквивалент buildHDD_hybryd.bat).
+# nasm ставится из apt: в репо есть nasm.exe только для Windows.
+# Ядро линкуется W^X-скриптом: наличие RWX-сегмента ломает сборку.
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка инструментов (nasm + кросс-тулчейн i686)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm gcc-i686-linux-gnu binutils-i686-linux-gnu python3
+
+      - name: [1/5] stage1, stage2, asm-объекты ядра
+        run: |
+          cd bootloader/src/arch/x86_64
+          mkdir -p "$RUNNER_TEMP/osiris"
+          B="$RUNNER_TEMP/osiris"
+          nasm -f bin   boot/stage1.asm        -o "$B/stage1.bin"
+          nasm -f bin   boot/stage2.asm        -o "$B/stage2.bin"
+          nasm -f elf32 boot/core_start.asm    -o "$B/start.o"
+          nasm -f elf32 core/interrupts.asm    -o "$B/interrupts.o"
+
+      - name: [2/5] ядро C (все модули core/*.c)
+        run: |
+          cd bootloader/src/arch/x86_64
+          B="$RUNNER_TEMP/osiris"
+          CFLAGS="-ffreestanding -nostdlib -O1 -fno-builtin \
+                  -mno-mmx -mno-sse -mno-sse2 -mno-sse3 -mno-3dnow \
+                  -mgeneral-regs-only -fno-pie -fno-stack-protector"
+          for src in core/*.c; do
+            obj="$B/$(basename "${src%.c}").o"
+            echo "  $src -> $obj"
+            i686-linux-gnu-gcc -c "$src" -o "$obj" $CFLAGS
+          done
+
+      - name: [3/5] линковка (linker.ld, W^X-проверка) + objcopy
+        run: |
+          cd bootloader/src/arch/x86_64
+          B="$RUNNER_TEMP/osiris"
+          i686-linux-gnu-ld -T linker.ld -o "$B/kernel.elf" \
+              "$B/start.o" "$B"/[a-z]*.o "$B/interrupts.o"
+          if readelf -l "$B/kernel.elf" | grep -q 'RWE'; then
+            echo '::error::RWX LOAD-сегмент — нарушение W^X, см. linker.ld PHDRS'
+            exit 1
+          fi
+          i686-linux-gnu-objcopy -O binary "$B/kernel.elf" "$B/kernel.bin"
+          echo "kernel.bin: $(stat -c%s "$B/kernel.bin") байт"
+
+      - name: [4/5] образ HDD 10 МБ + запись stage1/stage2/ядро + ОФС
+        run: |
+          cd bootloader/src/arch/x86_64
+          B="$RUNNER_TEMP/osiris"
+          python3 -c "open('$B/osiris.img','wb').write(b'\x00'*(20480*512))"
+          python3 -c "img=open('$B/osiris.img','r+b'); img.write(open('$B/stage1.bin','rb').read()); img.close()"
+          python3 -c "img=open('$B/osiris.img','r+b'); img.seek(1*512); img.write(open('$B/stage2.bin','rb').read()); img.close()"
+          python3 -c "img=open('$B/osiris.img','r+b'); img.seek(16*512); img.write(open('$B/kernel.bin','rb').read()); img.close()"
+          python3 mkofs.py "$B/osiris.img" fsroot --demo
+
+      - name: [5/5] сигнатура загрузчика 0xAA55
+        run: |
+          B="$RUNNER_TEMP/osiris"
+          python3 -c "
+          import struct
+          img = open('$B/osiris.img','rb'); img.seek(510)
+          sig = struct.unpack('<H', img.read(2))[0]
+          assert sig == 0xAA55, f'сигнатура {sig:#06x} != 0xAA55'
+          print('Boot signature OK')"
+
+      - name: Артефакт (osiris.img + kernel.elf для readelf)
+        uses: actions/upload-artifact@v4
+        with:
+          name: osiris-image
+          path: |
+            ${{ runner.temp }}/osiris/osiris.img
+            ${{ runner.temp }}/osiris/kernel.elf

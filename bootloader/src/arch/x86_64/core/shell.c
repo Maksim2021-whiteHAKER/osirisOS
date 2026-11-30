@@ -18,7 +18,7 @@ static const char* commands[] = {
     0
 };
 
-#define KERNEL_VERSION "1.1.6"
+#define KERNEL_VERSION "1.1.9"
 
 #define CMD_VER    0
 #define CMD_CLR    1
