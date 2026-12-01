@@ -390,3 +390,11 @@ void input_backspace(void) {          // удалить символ слева 
     g_cursor_col = save;
     update_cursor();
 }
+
+/* этап 14: курсор по линейной позиции экрана (ABI v2, слот 11) */
+void console_set_cursor(unsigned pos){
+    if (pos >= 80 * 25) pos = 80 * 25 - 1;   /* ABI не должен уводить курсор за экран */
+    g_cursor_row = pos / 80;
+    g_cursor_col = pos % 80;
+    update_cursor();
+}

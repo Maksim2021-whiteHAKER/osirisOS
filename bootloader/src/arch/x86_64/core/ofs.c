@@ -113,7 +113,9 @@ int ofs_read(const char *name){
             if (ata_read_sector(OFS_DATA_LBA + start + done / OFS_BLOCK_SIZE, buf) != 0) return -1;
             uint32_t n = size - done;
             if (n > OFS_BLOCK_SIZE) n = OFS_BLOCK_SIZE;
-            for (uint32_t j = 0; j < n; j++) print_char((char)buf[j]);
+            for (uint32_t j = 0; j < n; j++)
+                if (buf[j] != '\r') print_char((char)buf[j]);  /* CRLF: '\r' не печатаем,
+                    иначе хвост строки затирает её начало (баг этапа 15) */
             done += n;
         }
         if (size == 0) rus_print("(файл пустой)\n");

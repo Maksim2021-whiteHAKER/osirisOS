@@ -8,6 +8,35 @@
 uint8_t kbd_modifiers = 0;
 int ruskbd = 0;
 
+/* этап 14: кольцевой буфер клавиш для программ (ABI v2, слот 10).
+   SPSC: head пишет только IRQ1, tail читает только потребитель. */
+#define KBD_KEYBUF_SIZE 16
+static volatile int kbd_keybuf[KBD_KEYBUF_SIZE];
+static volatile unsigned char kbd_key_head = 0, kbd_key_tail = 0;
+   
+int kbd_read_key(void){
+    if (kbd_key_tail == kbd_key_head) return 0;    /* пусто */
+    int c = kbd_keybuf[kbd_key_tail];
+    kbd_key_tail = (unsigned char)((kbd_key_tail + 1) % KBD_KEYBUF_SIZE);
+    return c;
+}
+
+/* этап 14: положить клавишу в буфер программ (SPSC: пишет только IRQ1) */
+static void kbd_keybuf_push(int c){
+    unsigned char next = (unsigned char)((kbd_key_head + 1) % KBD_KEYBUF_SIZE);
+    if (next != kbd_key_tail){             /* буфер полон - теряем клавишу */
+        kbd_keybuf[kbd_key_head] = c;
+        kbd_key_head = next;
+    }
+}
+
+/* очистить буфер: tail = head, один байт - атомарно, IRQ не сломается */
+void kbd_flush(void){
+    kbd_key_tail = kbd_key_head;
+}
+
+volatile int kbd_program_mode = 0;  /* 1 = идёт программа: клавиши только в буфер */
+
 // Раскладка ЙЦУКЕН, кодировка CP866 (совпадает со шрифтом, который
 // stage2 заливает в знакогенератор VGA): А-Я = 0x80-0x9F, а-п = 0xA0-0xAF,
 // р-я = 0xE0-0xEF, Ё/ё = 0xF0/0xF1, № = 0xFC.
@@ -43,64 +72,65 @@ void irq_handler(int irq){
         timer_tick();
     }
     if (irq == 1){
-        // клава
         uint8_t sc = inb(0x60);
         int c = scancode_to_char(sc);
-        if (c == SPECIAL_ENTER){
-            if (input_len > 0){
-                string_copy(history[history_index], inputbuf, 256);
-                history_index = (history_index + 1) % 10;
-                if (history_count < 10) history_count++;
+
+        if (kbd_program_mode){
+            /* программа активна: inputbuf, историю и экран не трогаем,
+               иначе правка строки портит вывод программы.
+               Раскладку (Caps Lock) оставляем - от неё зависят коды клавиш. */
+            if (c == SPECIAL_CAPS_LOCK) ruskbd = !ruskbd;
+            if (c != 0) kbd_keybuf_push(c);
+        } else {
+            if (c == SPECIAL_ENTER){
+                if (input_len > 0){
+                    string_copy(history[history_index], inputbuf, 256);
+                    history_index = (history_index + 1) % 10;
+                    if (history_count < 10) history_count++;
+                }
+                history_pos = -1;
+                input_ready = 1;
+            } else if (c == SPECIAL_ARROW_UP){
+                if (history_count > 0){
+                    history_pos++;
+                    if (history_pos >= history_count) history_pos = history_count - 1;
+                    int real_idx = (history_index - 1 - history_pos + 10) % 10;
+                    load_history_line(real_idx);
+                }
+            } else if (c == SPECIAL_ARROW_DOWN){
+                if (history_pos > 0){
+                    history_pos--;
+                    int real_idx = (history_index - 1 - history_pos + 10) % 10;
+                    load_history_line(real_idx);
+                } else if (history_pos == 0){
+                    history_pos--;
+                    clear_input_line();
+                }
+            } else if (c == SPECIAL_ARROW_LEFT) {
+                input_left();
+            } else if (c == SPECIAL_ARROW_RIGHT) {
+                input_right();
+            } else if (c == SPECIAL_DELETE) {
+                input_delete();
+            } else if (c == SPECIAL_HOME) {
+                input_home();
+            } else if (c == SPECIAL_END) {
+                input_end();
+            } else if (c == SPECIAL_BACKSPACE){
+                input_backspace();
+            } else if (c == SPECIAL_TAB){
+                find_and_complete();
+            } else if (c == SPECIAL_CAPS_LOCK){
+                ruskbd = !ruskbd;   /* показ "Рус: ВКЛ/ВЫКЛ" вернёшь позже */
+            } else if (c > 0){
+                input_insert(c);
             }
-            history_pos = -1;
-            input_ready = 1;
-        } else if (c == SPECIAL_ARROW_UP){
-            if (history_count > 0){
-                history_pos++;
-                if (history_pos >= history_count) history_pos = history_count -1;
-                int real_idx = (history_index - 1 - history_pos + 10) % 10;
-                load_history_line(real_idx);
-            }
-        } else if (c == SPECIAL_ARROW_DOWN){
-            if (history_pos > 0){
-                history_pos--;
-                int real_idx = (history_index - 1 - history_pos + 10) % 10;
-                load_history_line(real_idx);
-            } else if (history_pos == 0){
-                history_pos--;
-                clear_input_line();
-            }
-        } else if (c == SPECIAL_ARROW_LEFT) {
-            input_left();            
-        } else if (c == SPECIAL_ARROW_RIGHT) {
-            input_right();   
-        } else if (c == SPECIAL_DELETE) {
-            input_delete();       
-        } else if (c == SPECIAL_HOME) {
-            input_home();
-        } else if (c == SPECIAL_END) {
-            input_end();                        
-        } else if (c == SPECIAL_BACKSPACE){
-            input_backspace();
-        } else if (c == SPECIAL_TAB){
-            find_and_complete();
-        } else if (c == SPECIAL_CAPS_LOCK){
-            ruskbd = !ruskbd;
-            if (ruskbd){
-                // rus_print("Рус: ВКЛ");   // "Рус: ВКЛ" (CP866)
-                // print_char('\n');
-                // redraw_input();
-                // clear_input_line();
-            } else {
-                // rus_print("Рус: ВЫКЛ"); // "Рус: ВЫКЛ" (CP866)
-                // print_char('\n');
-                // redraw_input();
-                // clear_input_line();
-            }
-        } else if (c > 0){
-            input_insert(c);
+
+            /* этап 14: дублируем клавишу в буфер для программ */
+            if (c != 0) kbd_keybuf_push(c);
         }
     }
+
     // потверждение прерываний для PIC
     // EOI
     if (irq >= 8) outb(PIC2_CMD, 0x20);

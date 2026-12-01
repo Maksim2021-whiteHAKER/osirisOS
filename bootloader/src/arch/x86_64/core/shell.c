@@ -18,7 +18,7 @@ static const char* commands[] = {
     0
 };
 
-#define KERNEL_VERSION "1.1.9"
+#define KERNEL_VERSION "1.2.0"
 
 #define CMD_VER    0
 #define CMD_CLR    1
@@ -49,11 +49,12 @@ static const char* commands[] = {
    ECX = версия ABI. Вызовы cdecl: аргументы в стеке, результат в EAX.
    Функции - уже существующие в ядре; таблица лишь публикует их.
    Программные заголовки: osapi.h (для C-программ), hello2.asm (пример asm). */
-#define OS_ABI_VERSION   1
-#define OS_ABI_FN_COUNT 10
+#define OS_ABI_VERSION   2
+#define OS_ABI_FN_COUNT 13
 /* 0 print_string (CP866), 1 rus_print (UTF-8), 2 print_uint, 3 print_int,
    4 print_hex, 5 ofs_read_buf, 6 ofs_write, 7 ofs_delete,
-   8 ofs_free_blocks, 9 uptime_seconds */
+   8 ofs_free_blocks, 9 uptime_seconds,
+   10 kbd_read_key (этап 14), 11 console_set_cursor, 12 clear_screen */
 const void* g_abi_table[OS_ABI_FN_COUNT];
 const unsigned int g_abi_version = OS_ABI_VERSION;
 
@@ -75,6 +76,9 @@ static void init_abi_table(void){
     g_abi_table[7] = (const void*)ofs_delete;
     g_abi_table[8] = (const void*)ofs_free_blocks;
     g_abi_table[9] = (const void*)uptime_seconds;
+    g_abi_table[10] = (const void*)kbd_read_key;      /* этап 14: ввод */
+    g_abi_table[11] = (const void*)console_set_cursor;
+    g_abi_table[12] = (const void*)clear_screen;
 }
 
 /* CP866-копии команд: ввод с клавиатуры приходит в CP866,
@@ -570,7 +574,12 @@ void shell_main() {
                             /* этап 12: запуск через трамплин - программа
                                получает EBX = таблицу ABI, ECX = версию ABI
                                (плоская GDT, программа как обычная функция) */
+                            input_ready = 0;
+                            kbd_flush();                     /* выкинуть клавиши, набранные при вводе команды */
+                            kbd_program_mode = 1;
                             abi_call_program((void*)OFS_PROG_ADDR);
+                            kbd_program_mode = 0;
+                            input_ready = 0;
                             set_color(FG_CYAN, BLACK_ATTR);
                             rus_print("программа завершилась\n");
                             reset_color();

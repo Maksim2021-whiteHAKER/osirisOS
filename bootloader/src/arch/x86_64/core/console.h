@@ -40,5 +40,6 @@ void input_end(void);
 void input_insert(char c);
 void input_delete(void);
 void input_backspace(void);
+void console_set_cursor(unsigned pos);
 
 #endif
