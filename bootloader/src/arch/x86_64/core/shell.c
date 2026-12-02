@@ -12,13 +12,14 @@
    Русский синоним = та же команда со сдвигом +CMD_COUNT_EN. */
 static const char* commands[] = {
     "ver", "clr", "help", "echo", "uptime", "ls", "cat", "write", "delete", "append", "info", "copy", "rename", "check",
-    "fix", "run",
+    "fix", "run", 
     "версия", "очистить", "помощь", "эхо", "время_работы", "дир", "читать", "записать", "удалить", "дополнить", "инфо",
     "копировать", "переименовать", "проверить", "исправить", "запустить",
     0
 };
 
-#define KERNEL_VERSION "1.2.0"
+#define KERNEL_VERSION "1.2.1"
+#define KERNEL_BUILD __DATE__ " " __TIME__
 
 #define CMD_VER    0
 #define CMD_CLR    1
@@ -622,7 +623,8 @@ void shell_main() {
                         reset_color();
                     }
                 } else if (cmd == CMD_VER){         /* ver / версия */
-                    printf("%r%s (C+asm)\n", "Ядро Осирис v", KERNEL_VERSION);
+                    printf("%r%s (C+asm) (build %s)\n", "Ядро Осирис v", KERNEL_VERSION, KERNEL_BUILD);
+                    printf("ABI v%d, %d %r\n", OS_ABI_VERSION, OS_ABI_FN_COUNT, "функций");
                 } else if (cmd == CMD_CLR){         /* clr / очистить */
                     clear_screen();
                 } else if (cmd == CMD_HELP){        /* help / помощь */
