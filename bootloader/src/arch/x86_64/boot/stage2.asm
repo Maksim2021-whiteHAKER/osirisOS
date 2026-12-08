@@ -1,11 +1,19 @@
+; bootloader/src/arch/x86_64/boot/stage2.asm
 ; stage2.asm второй этап загрузчика OSIRIS
+; Этап 15b: чтение ядра по OSIR-заголовку (размер из образа, кусками),
+; включение long mode (PAE -> LME -> PG) и прыжок на 64-битное ядро
+; по entry_point из заголовка.
 [bits 16]
 [org 0x0000] ; смещение внутри сегмента 0x1000
 
 ; Константы раскладки диска
 STAGE2_SECTORS equ 15 ; сколько секторов занимает stage2 (вместе со шрифтом)
 KERNEL_LBA     equ 16 ; первый сектор ядра (LBA = 1 + STAGE2_SECTORS)
-KERNEL_SECTORS equ 64 ; сколько секторов читать под ядро (запас на рост, 32 КБ)
+
+KERNEL_MAX_SECTORS equ 256     ; страховка от битого size (256*512 = 128 КБ)
+PT_PML4            equ 0x12000 ; таблицы страниц: свободная зона сразу после
+PT_PDPT            equ 0x13000 ; stage2 (stage2 кончается на 0x10000+7680 =
+PT_PD              equ 0x14000 ; = 0x11E00), буфер ядра с 0x20000
 
 stage2_start:
     ; настройка сегментов и стека (сегмент уже установлен в stage1)
@@ -54,12 +62,10 @@ stage2_start:
     cmp bx, 0xAA55
     jne .no_lba
 
-    ; чтение ядра по LBA через Disk Address Packet (AH=42h)
-    mov si, dap_kernel
-    mov dl, [boot_drive]
-    mov ah, 0x42
-    int 0x13
-    jc .disc_err
+    ; ===== 15b: чтение ядра по OSIR-заголовку =====
+    ; фаза 1: первый сектор ядра -> проверка magic -> размер из заголовка;
+    ; фаза 2: дочитать остальное кусками по 16 секторов
+    call kread15
 
     mov si, msg_loading_kernel
     call print_str
@@ -75,6 +81,82 @@ stage2_start:
     mov si, msg_disk_err
     call print_str
     jmp $
+
+; --------------------
+; kread15 - чтение ядра по OSIR-заголовку (этап 15b).
+; Фаза 1: сектор KERNEL_LBA -> 0x20000; magic "OSIR" (little-endian байты
+;         4F 52 49 53 = dword 0x5349524F); размер образа из offset 4.
+; Фаза 2: оставшиеся секторы кусками по 16 -> буфер с 0x20000 дальше.
+; Возврат только при успехе: ядро лежит на адресе компонования 0x20000.
+kread15:
+    mov esi, dap_hdr
+    mov word [esi+2], 1          ; 1 сектор
+    mov word [esi+4], 0          ; offset буфера
+    mov word [esi+6], 0x2000     ; сегмент буфера -> физ. 0x20000
+    mov dword [esi+8], KERNEL_LBA
+    mov dl, [boot_drive]
+    mov ah, 0x42
+    int 0x13
+    jc .fail_read
+
+    mov ax, 0x2000
+    mov es, ax
+    xor di, di
+    cmp dword [es:di], 0x5349524F   ; 'ORIS' - magic OSIR (little-endian)
+    jne .fail_magic
+
+    mov eax, [es:di+4]           ; размер ядра в байтах
+    test eax, eax
+    jz .fail_magic
+    add eax, 511
+    shr eax, 9                   ; всего секторов (округление вверх)
+    cmp eax, KERNEL_MAX_SECTORS
+    ja .fail_magic
+
+    mov ebx, eax
+    dec ebx                      ; осталось дочитать (фаза 1 прочла 1 сектор)
+    mov bp, 0x2020               ; сегмент текущего куска: продолжаем ПОСЛЕ
+                                 ; первого сектора: (0x20000+512)/16 = 0x2020
+    mov di, KERNEL_LBA + 1       ; текущий LBA
+.r2:
+    mov ecx, 16
+    cmp ebx, ecx
+    jae .rc
+    mov ecx, ebx                 ; последний кусок короче
+.rc:
+    mov [esi+2], cx
+    mov [esi+6], bp
+    mov [esi+8], di              ; LBA < 65536, старшие байты DAP уже 0
+    mov dl, [boot_drive]
+    mov ah, 0x42
+    int 0x13
+    jc .fail_read
+    sub ebx, ecx
+    mov ax, cx
+    shl ax, 5                    ; кусок * 512 / 16 -> прирост сегмента
+    add bp, ax
+    add di, cx
+    test ebx, ebx
+    jnz .r2
+    ret
+
+.fail_read:
+    mov si, msg_disk_err
+    call print_str
+    jmp $
+
+.fail_magic:
+    mov si, msg_bad_magic
+    call print_str
+    jmp $
+
+; Disk Address Packet для kread15 (поля патчатся перед каждым вызовом)
+dap_hdr:
+    db 0x10, 0
+    dw 1                         ; count
+    dw 0                         ; offset
+    dw 0x2000                    ; сегмент буфера
+    dq 0                         ; LBA
 
 ; --------------------
 ; print_string - вывод строки через BIOS (только в реальном режиме)
@@ -322,20 +404,21 @@ gdt_code_stage2:
     db 10011010b        ; Access (execute/read)
     db 11001111b        ; Flags + Limit
     db 0x00             ; Base high
+; 15b: 64-битный сегмент кода (селектор 0x20). L=1 - long mode,
+; G=0 - лимит не масштабируется (в LM лимит кодового сегмента игнорируется)
+gdt_code64:
+    dw 0xFFFF           ; Limit low
+    dw 0x0000           ; Base low
+    db 0x00             ; Base middle
+    db 10011010b        ; Access (execute/read)
+    db 00100000b        ; Flags: L=1, D=0, G=0
+    db 0x00             ; Base high
 gdt_end:
 
 ; физический адрес GDT: stage2 лежит на 0x1000:0x0000 = 0x10000
 gdt_desc:
     dw gdt_end - gdt_start - 1
     dd gdt_start + 0x10000
-
-; Disk Address Packet для чтения ядра по LBA
-dap_kernel:
-    db 0x10, 0          ; размер DAP, зарезервировано
-    dw KERNEL_SECTORS   ; сколько секторов читать
-    dw 0x0000           ; смещение буфера
-    dw 0x2000           ; сегмент буфера -> физ. 0x20000
-    dq KERNEL_LBA       ; начальный LBA ядра
 
 ; переменные
 boot_drive db 0x80
@@ -351,6 +434,7 @@ msg_mem db 'Memory: ', 0
 msg_mb db ' MB', 13, 10, 0
 msg_loading_kernel db 'Loading kernel...', 13, 10, 0
 msg_disk_err db 'Disk error!', 13, 10, 0
+msg_bad_magic db 'Kernel: bad OSIR header!', 13, 10, 0
 msg_no_lba db 'BIOS: no INT 13h extensions!', 13, 10, 0
 
 ; -----------------------------------------------------
@@ -376,11 +460,62 @@ protected_mode:
     ; тут CS ещё 0x18 (база 0x10000), поэтому линейный адрес = метка + 0x10000
     jmp 0x08:.flat+0x10000
 .flat:
-    mov dword [0xB8000], 0x0F4B0F4F   ; "KK" - стандартная видеопамять
+    mov dword [0xB8000], 0x0F4B0F4F   ; "KK" - признак "дошли до 32 бит"
 
-    ; Переход на ядро: оно СКОМПОНОВАНО на 0x20000 (linker.ld)
-    ; и загружено туда же через LBA-чтение
-    jmp 0x08:0x20000
+    ; ===== 15b: включение long mode и прыжок в ядро =====
+    cli
+    cld
+    ; очистить 12 КиБ под таблицы страниц (0x12000..0x14FFF):
+    ; RAM там не обязана быть нулевой после BIOS
+    mov edi, PT_PML4
+    xor eax, eax
+    mov ecx, 0x3000/4          ; 3 страницы по 4 КиБ
+    rep stosd
+    ; PML4[0] -> PDPT, PDPT[0] -> PD
+    mov dword [PT_PML4], PT_PDPT | 3
+    mov dword [PT_PDPT], PT_PD  | 3
+    ; PD: 512 записей по 2 MiB => тождественное отображение 0..1 GiB
+    mov edi, PT_PD
+    mov eax, 0x83              ; PRESENT | WRITE | PS (страница 2 MiB)
+    mov ecx, 512
+.pd:
+    mov [edi], eax
+    add eax, 0x200000
+    add edi, 8                 ; PDE = 8 байт: 4 байта пишем, 4 старших уже 0
+    loop .pd
+    ; PAE -> CR3 -> LME -> PG
+    mov eax, PT_PML4
+    mov cr3, eax
+    mov eax, cr4
+    or eax, 1 << 5             ; PAE
+    mov cr4, eax
+    mov ecx, 0xC0000080        ; IA32_EFER
+    rdmsr
+    or eax, 1 << 8             ; LME
+    wrmsr
+    mov eax, cr0
+    or eax, 0x80000000         ; PG (PE уже включён)
+    mov cr0, eax
+    ; CS 0x20 с базой 0: физический адрес = метка + 0x10000
+    ; (та же компенсация, что в jmp 0x08:.flat+0x10000 выше)
+    jmp 0x20:lm_entry+0x10000
+
+bits 64
+lm_entry:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov rsp, 0x90000
+    mov rax, [0x20008]         ; HEADER.entry_point (qword по смещению 8)
+    test rax, rax
+    jz .noentry
+    jmp rax
+.noentry:
+    cli
+    hlt
+    jmp .noentry
+; ===== конец 15b =====
 
 ; образ stage2 дополняем ровно до STAGE2_SECTORS секторов (в самом конце
 ; файла!), чтобы расположение ядра на диске не зависело от размера кода

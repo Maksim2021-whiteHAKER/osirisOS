@@ -1,19 +1,19 @@
+/* osiris-kernel/link-x86_64.x */
 ENTRY(_start)
 
 SECTIONS {
-    . = 0x200000;
+    . = 0x20000;
 
-    .text : {
-        *(.text .text.*)
-    }
+    .header : { KEEP(*(.header)) }
 
-    .rodata : {
-        *(.rodata .rodata.*)
-    }
+    . = ALIGN(512);   /* сектор 0 .bin = заголовок + нули; код со следующего */
 
-    .data : {
-        *(.data .data.*)
-    }
+    .text   : { *(.text .text.*) }
+    .rodata : { *(.rodata .rodata.*) }
+    .data   : { *(.data .data.*) }
+    .eh_frame_hdr : { *(.eh_frame_hdr) }
+    .eh_frame     : { *(.eh_frame) }
+    .got    : { *(.got .got.*) }   /* выбрасывать нельзя: там живые указатели */
 
     .bss : {
         __bss_start = .;
@@ -22,7 +22,3 @@ SECTIONS {
         __bss_end = .;
     }
 }
-
-/* Экспортируем символы для Rust */
-__bss_start = .;
-__bss_end = .;

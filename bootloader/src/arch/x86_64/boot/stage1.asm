@@ -1,3 +1,4 @@
+; bootloader/src/arch/x86_64/boot/stage1.asm
 ; stage1.asm (512 байт)
 [bits 16]
 [org 0x7C00]

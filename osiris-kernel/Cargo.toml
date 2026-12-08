@@ -1,3 +1,4 @@
+# osiris-kernel/Cargo.toml
 [package]
 name = "osiris-kernel"
 version = "0.1.0"
@@ -10,11 +11,4 @@ panic = "abort"
 panic = "abort"
 
 [dependencies]
-bootloader = "0.8.2"
-
-[target.'cfg(target_os = "none")']
-rustflags = [
-    "--cfg", "feature=\"no_std\"",
-    "-C", "link-arg=-Tlink-x86_64.x",
-    "-C", "linker=rust-lld"
-]
+spin = '0.9'

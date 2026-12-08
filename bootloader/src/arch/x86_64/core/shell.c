@@ -6,19 +6,20 @@
 #include "shell.h"
 #include "timer.h"
 #include "ofs.h"
+#include "heap.h"
 
 /* ===== КОМАНДЫ =====
    Верхний ряд — латиница, нижний — русские синонимы (в исходнике UTF-8).
    Русский синоним = та же команда со сдвигом +CMD_COUNT_EN. */
 static const char* commands[] = {
     "ver", "clr", "help", "echo", "uptime", "ls", "cat", "write", "delete", "append", "info", "copy", "rename", "check",
-    "fix", "run", 
+    "fix", "run", "heap",
     "версия", "очистить", "помощь", "эхо", "время_работы", "дир", "читать", "записать", "удалить", "дополнить", "инфо",
-    "копировать", "переименовать", "проверить", "исправить", "запустить",
+    "копировать", "переименовать", "проверить", "исправить", "запустить",  "куча",
     0
 };
 
-#define KERNEL_VERSION "1.2.1"
+#define KERNEL_VERSION "1.2.2"
 #define KERNEL_BUILD __DATE__ " " __TIME__
 
 #define CMD_VER    0
@@ -37,8 +38,9 @@ static const char* commands[] = {
 #define CMD_CHECK  13
 #define CMD_FIX    14
 #define CMD_RUN    15
-#define CMD_COUNT_EN 16     /* сколько команд в верхнем ряду */
-#define CMD_MAX      32     /* всего команд (лат + рус) */
+#define CMD_HEAP   16
+#define CMD_COUNT_EN 17     /* сколько команд в верхнем ряду */
+#define CMD_MAX      34     /* всего команд (лат + рус) */
 #define CMD_BUF      16     /* размер CP866-копии (до 15 байт) */
 
 /* этап 10: программы грузятся на 1 МиБ — выше stage2 (0x10000)
@@ -625,6 +627,16 @@ void shell_main() {
                 } else if (cmd == CMD_VER){         /* ver / версия */
                     printf("%r%s (C+asm) (build %s)\n", "Ядро Осирис v", KERNEL_VERSION, KERNEL_BUILD);
                     printf("ABI v%d, %d %r\n", OS_ABI_VERSION, OS_ABI_FN_COUNT, "функций");
+                } else if (cmd == CMD_HEAP){
+                    uint32_t fb = 0, ub = 0, nb = 0;
+                    heap_stats(&fb, &ub, &nb);
+                    rus_print("свободное хранилище: свободно ");
+                    print_uint(fb);
+                    rus_print(" байт, занято ");
+                    print_uint(ub);
+                    rus_print(", свободных блоков ");
+                    print_uint(nb);
+                    print_string("\n");
                 } else if (cmd == CMD_CLR){         /* clr / очистить */
                     clear_screen();
                 } else if (cmd == CMD_HELP){        /* help / помощь */
