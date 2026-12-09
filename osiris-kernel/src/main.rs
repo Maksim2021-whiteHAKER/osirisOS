@@ -1,7 +1,9 @@
-// osiris-kernel/src/main.rs - этап 16a: ATA-PIO драйвер диска (polling)
-// + регрессия 15c (куча). Ожидаемый вывод в QEMU:
+// osiris-kernel/src/main.rs - этап 16b: парсер ОФС (суперблок,
+// таблица файлов, битмап, чтение файла) + регрессия 15c/16a.
+// Ожидаемый вывод в QEMU:
 //   15c: kucha 7/7 OK
 //   16a: ata 3/3 OK
+//   16b: ofs 4/4 OK + ls 5 файлов + содержимое привет.txt
 #![no_std]
 #![no_main]
 // alloc_error_handler на свежем Rust (>= 1.68) не нужен - есть
@@ -11,6 +13,7 @@
 extern crate alloc;
 mod allocator;
 mod ata;
+mod ofs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::panic::PanicInfo;
@@ -101,7 +104,7 @@ fn kputs(s: &str) {
     kputs_c(s, ATTR_DEF);
 }
 
-/// Десятичное число (размеры ядра/файлов - понадобится в 16b).
+/// Десятичное число (размеры ядра/файлов).
 fn kputdec(mut n: usize) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
@@ -116,6 +119,13 @@ fn kputdec(mut n: usize) {
     while i < buf.len() {
         kputc(buf[i], ATTR_DEF);
         i += 1;
+    }
+}
+
+/// Байты (уже CP866) на экран - имена и тексты ОФС.
+fn kputs_cp866(bytes: &[u8]) {
+    for &b in bytes {
+        kputc(b, ATTR_DEF);
     }
 }
 
@@ -276,7 +286,7 @@ fn tests_15c() -> bool {
     }
 }
 
-// ---------- тесты ATA (16a) ----------
+// ---------- тесты ATA (16a, без изменений) ----------
 
 // буфер одного сектора (512 байт)
 static mut SECTOR: [u16; 256] = [0; 256];
@@ -327,17 +337,155 @@ fn tests_16a() -> bool {
     good = good && magic == 0x5349524F && size > 512 && size <= 131072;
     if good {
         ok += 1;
-        kputs_c("[16a] t3 osir header OK\n", ATTR_OK);
-        kputs("kernel: ");
+        kputs_c("[16a] t3 osir OK, kernel ", ATTR_OK);
         kputdec(size as usize);
-        kputs(" bayt = ");
-        kputdec((size as usize + 511) / 512);
-        kputs(" sektorov\n");
+        kputs(" bayt\n");
     } else {
-        kputs_c("[16a] t3 osir header FAIL\n", ATTR_ERR);
+        kputs_c("[16a] t3 osir FAIL\n", ATTR_ERR);
     }
 
     ok == 3
+}
+
+// ---------- тесты ОФС (16b) ----------
+
+// буфер сектора под содержимое файла
+static mut FILE_BUF: [u16; 256] = [0; 256];
+
+// привет.txt из mkofs.py (CP866, 51 байт) - эталон содержимого
+static WANT_CONTENT: [u8; 51] = [
+    0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2, 0x20, 0xA8,
+    0xA7, 0x20, 0x8E, 0x94, 0x91, 0x21, 0x0D, 0x0A,
+    0x94, 0xA0, 0xA9, 0xAB, 0xAE, 0xA2, 0xA0, 0xEF,
+    0x20, 0xE1, 0xA8, 0xE1, 0xE2, 0xA5, 0xAC, 0xA0,
+    0x20, 0x8E, 0x91, 0x88, 0x90, 0x88, 0x91, 0x20,
+    0xE0, 0xA0, 0xA1, 0xAE, 0xE2, 0xA0, 0xA5, 0xE2,
+    0x2E, 0x0D, 0x0A,
+];
+
+/// Байт j из FILE_BUF (u16-сектор, little-endian).
+unsafe fn file_byte(j: usize) -> u8 {
+    unsafe {
+        let w = FILE_BUF[j >> 1];
+        if j & 1 == 0 { (w & 0xFF) as u8 } else { (w >> 8) as u8 }
+    }
+}
+
+// Ожидания t2 - из лога mkofs последней сборки (5 файлов, блоки 0..13).
+// Порядок записей в таблице = sorted(os.listdir) у mkofs.
+fn tests_16b() -> bool {
+    let mut ok = 0usize;
+
+    // t1: суперблок
+    let good = ofs::ofs_init() && ofs::super_table_entries() == 128;
+    if good {
+        ok += 1;
+        kputs_c("[16b] t1 super OK: OFS1 v1, dannye s LBA ", ATTR_OK);
+        kputdec(ofs::super_data_lba() as usize);
+        kputs(", ");
+        kputdec(ofs::super_total_blocks() as usize);
+        kputs(" blokov\n");
+    } else {
+        kputs_c("[16b] t1 super FAIL\n", ATTR_ERR);
+    }
+
+    // t2: таблица - имена, размеры и стартовые блоки + ls на экран
+    let exp: [(&str, u32, u32); 5] = [
+        ("edit.bin", 3056, 0),
+        ("hello2.bin", 884, 6),
+        ("hello2c.bin", 916, 8),
+        ("keytest.bin", 1256, 10),
+        ("привет.txt", 51, 13),
+    ];
+    let mut count = 0usize;
+    let mut tbl_ok = true;
+    for i in 0..ofs::TABLE_ENTRIES {
+        if ofs::entry_flags(i) == ofs::FLAG_FILE {
+            if count < 5 {
+                let e = &exp[count];
+                let mut nm = [0u8; 48];
+                let len = ofs::entry_name(i, &mut nm);
+                tbl_ok = tbl_ok
+                    && ofs::entry_size(i) == e.1
+                    && ofs::entry_start(i) == e.2
+                    && len == e.0.as_bytes().len()
+                    && &nm[..len] == e.0.as_bytes();
+            }
+            count += 1;
+        }
+    }
+    let good = tbl_ok && count == 5;
+    if good {
+        ok += 1;
+        kputs_c("[16b] t2 tablica OK: ", ATTR_OK);
+        kputdec(count);
+        kputs(" fajlov, imena+razmery\n");
+        // ls: показываем таблицу (имена UTF-8 -> CP866 шрифтом VGA)
+        for i in 0..ofs::TABLE_ENTRIES {
+            if ofs::entry_flags(i) == ofs::FLAG_FILE {
+                let size = ofs::entry_size(i);
+                let start = ofs::entry_start(i);
+                let mut nm = [0u8; 48];
+                let len = ofs::entry_name(i, &mut nm);
+                let mut nm8 = [0u8; 48];
+                let n8 = ofs::utf8_to_cp866(&nm[..len], &mut nm8);
+                kputs("  ");
+                kputs_cp866(&nm8[..n8]);
+                let mut pad = n8;
+                while pad < 12 {
+                    kputc(b' ', ATTR_DEF);
+                    pad += 1;
+                }
+                kputdec(size as usize);
+                kputs(" bayt blok ");
+                kputdec(start as usize);
+                kputs("\n");
+            }
+        }
+    } else {
+        kputs_c("[16b] t2 tablica FAIL: ", ATTR_ERR);
+        kputdec(count);
+        kputs(" fajlov\n");
+    }
+
+    // t3: битовая карта - заняты ровно блоки 0..13
+    let used = ofs::bitmap_used();
+    let mut good = used == 14;
+    for b in 0..14u32 {
+        good = good && ofs::bitmap_bit(b) == 1;
+    }
+    if good {
+        ok += 1;
+        kputs_c("[16b] t3 bitmap OK: ", ATTR_OK);
+        kputdec(used as usize);
+        kputs(" blokov zanyato\n");
+    } else {
+        kputs_c("[16b] t3 bitmap FAIL\n", ATTR_ERR);
+    }
+
+    // t4: содержимое привет.txt - блок 13 -> LBA 294, 51 байт CP866
+    let rd =
+        unsafe { ofs::ofs_read_file(13, 51, core::ptr::addr_of_mut!(FILE_BUF) as *mut u8, 512) };
+    let mut good = rd;
+    for j in 0..51usize {
+        good = good && unsafe { file_byte(j) == WANT_CONTENT[j] };
+    }
+    if good {
+        ok += 1;
+        kputs_c("[16b] t4 content OK: ", ATTR_OK);
+        for j in 0..51usize {
+            let b = unsafe { file_byte(j) };
+            match b {
+                b'\r' | b'\n' => kputc(b' ', ATTR_DEF),
+                b => kputc(b, ATTR_DEF),
+            }
+        }
+        kputs("\n");
+    } else {
+        kputs_c("[16b] t4 content FAIL\n", ATTR_ERR);
+    }
+
+    ok == 4
 }
 
 // ---------- точка входа ----------
@@ -348,8 +496,9 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 16a: ATA-PIO disk + kucha\n\n");
+    kputs("OSIRIS 16b: OFS + ATA-PIO + kucha\n");
 
+    // --- куча (15c) ---
     let ok0 = t0_alloc_crates();
     kputs_c(
         if ok0 { "[15c] t0 Box/Vec/String OK\n" } else { "[15c] t0 Box/Vec/String FAIL\n" },
@@ -357,24 +506,25 @@ pub extern "C" fn _start() -> ! {
     );
 
     let okheap = ok0 && tests_15c();
+    kputs_c(
+        if okheap { "15c: kucha 7/7 OK\n" } else { "15c: FAIL - sm. stroki vyshe\n" },
+        if okheap { ATTR_OK } else { ATTR_ERR },
+    );
 
-    kputs("\n");
-    if okheap {
-        kputs_c("15c: kucha 7/7 OK\n", ATTR_OK);
-    } else {
-        kputs_c("15c: FAIL - sm. stroki vyshe\n", ATTR_ERR);
-    }
-
-    kputs("\n");
-    kputs("ATA-PIO: 0x1F0, master, LBA28, polling\n");
+    // --- ATA (16a) ---
     let okata = tests_16a();
+    kputs_c(
+        if okata { "16a: ata 3/3 OK\n" } else { "16a: ata FAIL - sm. stroki vyshe\n" },
+        if okata { ATTR_OK } else { ATTR_ERR },
+    );
 
+    // --- ОФС (16b) ---
+    let okofs = tests_16b();
     kputs("\n");
-    if okata {
-        kputs_c("16a: ata 3/3 OK\n", ATTR_OK);
-    } else {
-        kputs_c("16a: ata FAIL - sm. stroki vyshe\n", ATTR_ERR);
-    }
+    kputs_c(
+        if okofs { "16b: ofs 4/4 OK\n" } else { "16b: ofs FAIL - sm. stroki vyshe\n" },
+        if okofs { ATTR_OK } else { ATTR_ERR },
+    );
 
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
