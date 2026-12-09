@@ -1,13 +1,16 @@
-// osiris-kernel/src/main.rs - этап 15c: free-list куча с настоящим kfree
-// Ожидаемый вывод в QEMU: 15c: kucha 7/7 OK
+// osiris-kernel/src/main.rs - этап 16a: ATA-PIO драйвер диска (polling)
+// + регрессия 15c (куча). Ожидаемый вывод в QEMU:
+//   15c: kucha 7/7 OK
+//   16a: ata 3/3 OK
 #![no_std]
 #![no_main]
 // alloc_error_handler на свежем Rust (>= 1.68) не нужен - есть
 // дефолтный OOM-handler. Если компилятор попросит - верни
-// #![feature(alloc_error_handler)] и добавь handler из чата.
+// #![feature(alloc_error_handler)] и добавь handler из истории.
 
 extern crate alloc;
 mod allocator;
+mod ata;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::panic::PanicInfo;
@@ -30,7 +33,7 @@ static HEADER: KernelHeader = KernelHeader {
     entry_point: _start,
 };
 
-// ---------- VGA: курсорный вывод (в 15b каждый вызов затирал экран) ----------
+// ---------- VGA: курсорный вывод с прокруткой ----------
 
 const VGA: usize = 0xb8000;
 const COLS: usize = 80;
@@ -98,7 +101,25 @@ fn kputs(s: &str) {
     kputs_c(s, ATTR_DEF);
 }
 
-// ---------- тесты ----------
+/// Десятичное число (размеры ядра/файлов - понадобится в 16b).
+fn kputdec(mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while i < buf.len() {
+        kputc(buf[i], ATTR_DEF);
+        i += 1;
+    }
+}
+
+// ---------- тесты кучи (15c, без изменений) ----------
 
 // t0: Box/Vec/String через #[global_allocator] (мост над kmalloc/kfree).
 // Главный признак 15c: после drop память реально возвращается в кучу.
@@ -116,7 +137,7 @@ fn t0_alloc_crates() -> bool {
     drop(s);
     drop(v);
     drop(b);
-    ok && allocator::heap_allocations() == 0 
+    ok && allocator::heap_allocations() == 0
 }
 
 // t1..t6 - сырые kmalloc/kfree
@@ -255,6 +276,70 @@ fn tests_15c() -> bool {
     }
 }
 
+// ---------- тесты ATA (16a) ----------
+
+// буфер одного сектора (512 байт)
+static mut SECTOR: [u16; 256] = [0; 256];
+
+fn tests_16a() -> bool {
+    let mut ok = 0usize;
+
+    // t1: IDENTIFY - диск отвечает; число LBA-секторов лежит в словах
+    // 60/61 (в 57/58 - ёмкость в CHS-геометрии, у QEMU они не равны
+    // числу секторов образа). Образ от makehdd всегда 10 МБ = 20480.
+    let ident_ok = ata::ata_identify();
+    let total = (ata::ident_word(60) as u32) | ((ata::ident_word(61) as u32) << 16);
+    let mut good = ident_ok && total == 20480;
+    if good {
+        ok += 1;
+        kputs_c("[16a] t1 identify OK ", ATTR_OK);
+        kputdec(total as usize);
+        kputs(" sektorov\n");
+    } else {
+        kputs_c("[16a] t1 identify FAIL\n", ATTR_ERR);
+        // диагностика: если нули - сам IDENTIFY не прошёл;
+        // если числа есть - смотрим, в каких словах они лежат
+        kputs("  ident: 57=");
+        kputdec(ata::ident_word(57) as usize);
+        kputs(" 58=");
+        kputdec(ata::ident_word(58) as usize);
+        kputs(" 60=");
+        kputdec(ata::ident_word(60) as usize);
+        kputs(" 61=");
+        kputdec(ata::ident_word(61) as usize);
+        kputs("\n");
+    }
+
+    // t2: LBA 0 - загрузочный сектор stage1: сигнатура 55AA (байты 510-511)
+    good = unsafe { ata::ata_read_sectors(0, 1, core::ptr::addr_of_mut!(SECTOR) as *mut u8) };
+    good = good && unsafe { SECTOR[255] == 0xAA55 };
+    if good {
+        ok += 1;
+        kputs_c("[16a] t2 mbr 55AA OK\n", ATTR_OK);
+    } else {
+        kputs_c("[16a] t2 mbr 55AA FAIL\n", ATTR_ERR);
+    }
+
+    // t3: LBA 16 - OSIR-заголовок ядра: magic + разумный размер
+    good = unsafe { ata::ata_read_sectors(16, 1, core::ptr::addr_of_mut!(SECTOR) as *mut u8) };
+    let magic = unsafe { (SECTOR[0] as u32) | ((SECTOR[1] as u32) << 16) };
+    let size = unsafe { (SECTOR[2] as u32) | ((SECTOR[3] as u32) << 16) };
+    good = good && magic == 0x5349524F && size > 512 && size <= 131072;
+    if good {
+        ok += 1;
+        kputs_c("[16a] t3 osir header OK\n", ATTR_OK);
+        kputs("kernel: ");
+        kputdec(size as usize);
+        kputs(" bayt = ");
+        kputdec((size as usize + 511) / 512);
+        kputs(" sektorov\n");
+    } else {
+        kputs_c("[16a] t3 osir header FAIL\n", ATTR_ERR);
+    }
+
+    ok == 3
+}
+
 // ---------- точка входа ----------
 
 #[no_mangle]
@@ -263,7 +348,7 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 15c: free-list kucha (kmalloc/kfree)\n\n");
+    kputs("OSIRIS 16a: ATA-PIO disk + kucha\n\n");
 
     let ok0 = t0_alloc_crates();
     kputs_c(
@@ -271,13 +356,24 @@ pub extern "C" fn _start() -> ! {
         if ok0 { ATTR_OK } else { ATTR_ERR },
     );
 
-    let ok = ok0 && tests_15c();
+    let okheap = ok0 && tests_15c();
 
     kputs("\n");
-    if ok {
+    if okheap {
         kputs_c("15c: kucha 7/7 OK\n", ATTR_OK);
     } else {
         kputs_c("15c: FAIL - sm. stroki vyshe\n", ATTR_ERR);
+    }
+
+    kputs("\n");
+    kputs("ATA-PIO: 0x1F0, master, LBA28, polling\n");
+    let okata = tests_16a();
+
+    kputs("\n");
+    if okata {
+        kputs_c("16a: ata 3/3 OK\n", ATTR_OK);
+    } else {
+        kputs_c("16a: ata FAIL - sm. stroki vyshe\n", ATTR_ERR);
     }
 
     loop {
