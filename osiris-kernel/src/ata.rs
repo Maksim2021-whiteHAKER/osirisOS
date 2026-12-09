@@ -18,8 +18,13 @@
 //   ata_read_sectors(lba, count, buf) -> bool
 //                            - PIO-чтение count (1..=255) секторов
 //                              в buf (нужно count*512 байт)
-//
-// Запись на диск появится на этапе редактора (16c).
+//   ata_write_sectors(lba, count, buf) -> bool
+//                            - PIO-запись count (1..=255) секторов
+//                              из buf (этап 16d): зеркало чтения -
+//                              команда 0x30 вместо 0x20, outsw
+//                              вместо insw; после последних данных
+//                              устройство ещё BSY (пишет на носитель),
+//                              дожидаемся сброса перед выходом
 //
 // Доступ к портам под cfg: НЕ-linux (ядро) - настоящие in/out;
 // linux (host-тест) - хуки host_*, за которыми фейковый контроллер.
@@ -63,6 +68,22 @@ mod ports {
             );
         }
     }
+    /// Пишет words 16-битных слов из buf в порт (читает через DS:RSI;
+    /// в long mode база DS = 0, так что это честный указатель).
+    #[inline(always)]
+    pub unsafe fn outsw(port: u16, buf: *const u16, words: usize) {
+        unsafe {
+            asm!(
+                "cld",
+                "rep outsw",
+                in("dx") port,
+                in("ecx") words,
+                inout("rsi") buf as usize => _,
+                lateout("rcx") _,
+                options(nostack)
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -72,6 +93,7 @@ mod ports {
         pub fn host_in8(port: u16) -> u8;
         pub fn host_out8(port: u16, v: u8);
         pub fn host_insw(port: u16, buf: *mut u16, words: usize);
+        pub fn host_outsw(port: u16, buf: *const u16, words: usize);
     }
 
     #[inline(always)]
@@ -88,6 +110,11 @@ mod ports {
     pub unsafe fn insw(port: u16, buf: *mut u16, words: usize) {
         unsafe { host_insw(port, buf, words) }
     }
+
+    #[inline(always)]
+    pub unsafe fn outsw(port: u16, buf: *const u16, words: usize) {
+        unsafe { host_outsw(port, buf, words) }
+    }
 }
 
 // --- регистры первичного канала ---
@@ -102,6 +129,7 @@ const ATA_STATUS: u16 = 0x1F7; // чтение: статус, запись: ко
 const ATA_ALT: u16 = 0x3F6; // альтернативный статус (для паузы)
 
 const CMD_READ: u8 = 0x20; // READ SECTORS
+const CMD_WRITE: u8 = 0x30; // WRITE SECTORS (16d)
 const CMD_IDENTIFY: u8 = 0xEC; // IDENTIFY DEVICE
 
 const ST_BSY: u8 = 0x80;
@@ -225,5 +253,62 @@ pub unsafe fn ata_read_sectors(lba: u32, count: u8, buf: *mut u8) -> bool {
             io_wait();
         }
         true
+    }
+}
+
+// --- запись секторов (16d) ---
+
+/// PIO-запись count (1..=255) секторов из buf на LBA (buf держит
+/// count*512 байт). Зеркало чтения: та же выборка диска и LBA,
+/// команда 0x30 вместо 0x20, outsw вместо insw. Отличия:
+/// после передачи последних данных устройство уходит в BSY, пока
+/// пишет сектор на носитель, - дожидаемся сброса, чтобы сразу за
+/// записью можно было читать (сохранение ОФС читает метаданные
+/// назад той же командой).
+pub unsafe fn ata_write_sectors(lba: u32, count: u8, buf: *const u8) -> bool {
+    unsafe {
+        if count == 0 || lba >= 1 << 28 {
+            return false;
+        }
+        // выбрать диск и задать LBA - как при чтении
+        ports::out8(ATA_DRIVE, 0xE0 | ((lba >> 24) & 0x0F) as u8);
+        io_wait();
+        if !wait_not_bsy() {
+            return false;
+        }
+        ports::out8(ATA_SECCOUNT, count);
+        ports::out8(ATA_LBA0, (lba & 0xFF) as u8);
+        ports::out8(ATA_LBA1, ((lba >> 8) & 0xFF) as u8);
+        ports::out8(ATA_LBA2, ((lba >> 16) & 0xFF) as u8);
+        ports::out8(ATA_DRIVE, 0xE0 | ((lba >> 24) & 0x0F) as u8);
+        io_wait();
+        ports::out8(ATA_STATUS, CMD_WRITE);
+
+        let mut p = buf as *const u16;
+        let mut left = count as usize;
+        while left > 0 {
+            // ждать готовности сектора (BSY=0 и DRQ=1)
+            let mut n = TIMEOUT;
+            let mut st;
+            loop {
+                st = ports::in8(ATA_STATUS);
+                if st & ST_BSY == 0 {
+                    break;
+                }
+                n -= 1;
+                if n == 0 {
+                    return false;
+                }
+            }
+            if st & ST_ERR != 0 || st & ST_DRQ == 0 {
+                return false;
+            }
+            ports::outsw(ATA_DATA, p, 256);
+            p = p.add(256);
+            left -= 1;
+            io_wait();
+        }
+        // носитель: после последних данных устройство ещё BSY
+        wait_not_bsy()
     }
 }

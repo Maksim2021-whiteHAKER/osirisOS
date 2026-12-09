@@ -29,7 +29,7 @@ pub struct EdDoc {
     pub cur: usize,        // позиция курсора: индекс в doc
     pub view_top: usize,   // номер первой видимой строки документа
     pub insert_mode: bool, // true = ВСТАВКА (Ins переключает)
-    pub modified: bool,    // были правки (16d: сохранение по F5/Esc-S)
+    pub modified: bool,    // были правки (16d: сохранение по Esc-S)
 }
 
 impl EdDoc {
@@ -55,6 +55,11 @@ impl EdDoc {
             d.doc.push(b);
         }
         d
+    }
+
+    /// Документ записан в ОФС (16d): флаг правок снимается.
+    pub fn mark_saved(&mut self) {
+        self.modified = false;
     }
 
     // ---------- геометрия строк (порт edit.c) ----------

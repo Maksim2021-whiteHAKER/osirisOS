@@ -18,6 +18,13 @@
 // Буферы статические (~13 КБ .bss): парсер не зависит от кучи.
 // Доступ к диску - через crate::ata (в host-тесте - фейковый
 // контроллер с настоящим образом от mkofs.py).
+//
+// Запись (16d): ofs_save_file() - создать/вырастить/ужать/переехать,
+// ofs_delete(); данные пишутся по секторам (хвост последнего - нули),
+// таблица и битовая карта перезаписываются на диск ЦЕЛИКОМ, суперблок
+// не трогается (все его поля при записи не меняются). ofs_find() -
+// поиск записи по имени (UTF-8). Журнала в ОФС нет: отказ посреди
+// save может оставить диск несогласованным - фиксировано комментарием.
 // ============================================================
 
 use crate::ata;
@@ -246,4 +253,239 @@ pub fn utf8_to_cp866(src: &[u8], out: &mut [u8]) -> usize {
         }
     }
     n
+}
+
+// ---------- запись (16d) ----------
+
+static mut STAGE: [u16; 256] = [0; 256]; // сектор-буфер под запись
+
+/// Установка/сброс бита блока в битовой карте (в памяти; на диск
+/// пишут ofs_save_file/ofs_delete). Обратна bitmap_bit: тот же
+/// порядок бит - от старшего бита байта.
+fn bitmap_set_bit(block: u32, on: bool) {
+    unsafe {
+        let b = block as usize;
+        let wi = b >> 4;
+        let shift: u16 = if (b >> 3) & 1 == 1 { 8 } else { 0 };
+        let mask: u16 = (0x80u16 >> ((b & 7) as u16)) << shift;
+        BITMAP_BUF[wi] = if on {
+            BITMAP_BUF[wi] | mask
+        } else {
+            BITMAP_BUF[wi] & !mask
+        };
+    }
+}
+
+fn set_entry_size(i: usize, size: u32) {
+    unsafe {
+        TABLE_BUF[i * 32 + 24] = (size & 0xFFFF) as u16;
+        TABLE_BUF[i * 32 + 25] = (size >> 16) as u16;
+    }
+}
+
+fn set_entry_start(i: usize, start: u32) {
+    unsafe {
+        TABLE_BUF[i * 32 + 26] = (start & 0xFFFF) as u16;
+        TABLE_BUF[i * 32 + 27] = (start >> 16) as u16;
+    }
+}
+
+fn set_entry_flags(i: usize, f: u8) {
+    unsafe {
+        TABLE_BUF[i * 32 + 28] = f as u16;
+    }
+}
+
+/// Имя в слот (name <= 47 байт UTF-8) + нули до 48 байт.
+fn set_entry_name(i: usize, name: &[u8]) {
+    unsafe {
+        for w in 0..24usize {
+            TABLE_BUF[i * 32 + w] = 0;
+        }
+        for (k, &b) in name.iter().enumerate() {
+            if k >= 47 {
+                break;
+            }
+            let wi = i * 32 + (k >> 1);
+            if k & 1 == 0 {
+                TABLE_BUF[wi] |= b as u16;
+            } else {
+                TABLE_BUF[wi] |= (b as u16) << 8;
+            }
+        }
+    }
+}
+
+/// Индекс записи файла по имени (UTF-8, до 47 байт) или None.
+pub fn ofs_find(name: &[u8]) -> Option<usize> {
+    for i in 0..TABLE_ENTRIES {
+        if entry_flags(i) != FLAG_FILE {
+            continue;
+        }
+        let mut nm = [0u8; 48];
+        let len = entry_name(i, &mut nm);
+        if len == name.len() && &nm[..len] == name {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Первый подряд свободный отрезок из need блоков: Some(старт) или
+/// None (места нет). need == 0 -> Some(0) без просмотра карты.
+fn find_free_run(need: u32) -> Option<u32> {
+    if need == 0 {
+        return Some(0);
+    }
+    let total = super_total_blocks();
+    let mut run = 0u32;
+    let mut b = 0u32;
+    while b < total {
+        if bitmap_bit(b) == 0 {
+            run += 1;
+            if run == need {
+                return Some(b + 1 - need);
+            }
+        } else {
+            run = 0;
+        }
+        b += 1;
+    }
+    None
+}
+
+/// Сохраняет len байтов из data под именем name (UTF-8, до 47 байт).
+/// Возвращает стартовый блок файла или None (нет места/слота, ошибка
+/// записи). Логика распределения:
+///   - need = ceil(len/512); если файл рос - сначала пробуем
+///     ДОРАСТИТЬ НА МЕСТЕ (блоки прямо за файлом свободны), иначе
+///     ПЕРЕЕХАТЬ на первый свободный отрезок; старые блоки
+///     освобождаются только ПОСЛЕ успешного поиска нового отрезка;
+///   - данные пишутся по сектору, хвост последнего сектора - нули;
+///   - новое имя занимает первый свободный слот таблицы;
+///   - на диск перезаписываются таблица (16 секторов) и битовая
+///     карта (8); суперблок константный - не пишется.
+pub unsafe fn ofs_save_file(name: &[u8], data: *const u8, len: usize) -> Option<u32> {
+    unsafe {
+        if name.is_empty() || name.len() > 47 {
+            return None;
+        }
+        let need = ((len as u32) + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        let old = ofs_find(name).map(|i| (i, entry_start(i), entry_size(i)));
+        let (mut start, have) = match old {
+            Some((_, s, sz)) => (s, (sz + BLOCK_SIZE - 1) / BLOCK_SIZE),
+            None => (0, 0),
+        };
+
+        if need > have {
+            // вырастить: сначала на месте, иначе - переехать
+            let mut fits_here = true;
+            for b in have..need {
+                if bitmap_bit(start + b) != 0 {
+                    fits_here = false;
+                    break;
+                }
+            }
+            if fits_here {
+                for b in have..need {
+                    bitmap_set_bit(start + b, true);
+                }
+            } else {
+                let ns = find_free_run(need)?;
+                for b in 0..have {
+                    bitmap_set_bit(start + b, false);
+                }
+                for b in 0..need {
+                    bitmap_set_bit(ns + b, true);
+                }
+                start = ns;
+            }
+        } else if need < have {
+            // ужать: освободить хвостовые блоки
+            for b in need..have {
+                bitmap_set_bit(start + b, false);
+            }
+        }
+
+        // данные - по сектору, хвост нулями (len == 0: ничего не пишем)
+        let stage = core::ptr::addr_of_mut!(STAGE) as *mut u8;
+        for k in 0..need as usize {
+            core::ptr::write_bytes(stage, 0, 512);
+            let off = k * 512;
+            let chunk = if len - off < 512 { len - off } else { 512 };
+            if chunk > 0 {
+                core::ptr::copy_nonoverlapping(data.add(off), stage, chunk);
+            }
+            if !ata::ata_write_sectors(DATA_START + start + k as u32, 1, stage as *const u8) {
+                return None;
+            }
+        }
+
+        // таблица: обновить существующую запись или создать новую
+        let idx = match old {
+            Some((i, _, _)) => i,
+            None => match (0..TABLE_ENTRIES).find(|&i| entry_flags(i) == 0) {
+                Some(i) => {
+                    set_entry_name(i, name);
+                    set_entry_flags(i, FLAG_FILE);
+                    i
+                }
+                None => return None, // таблица полна (128 записей)
+            },
+        };
+        set_entry_size(idx, len as u32);
+        set_entry_start(idx, start);
+
+        // метаданные на диск: таблица, затем битовая карта
+        if !ata::ata_write_sectors(
+            TABLE_LBA,
+            TABLE_SECT as u8,
+            core::ptr::addr_of!(TABLE_BUF) as *const u8,
+        ) {
+            return None;
+        }
+        if !ata::ata_write_sectors(
+            BITMAP_LBA,
+            BITMAP_SECT as u8,
+            core::ptr::addr_of!(BITMAP_BUF) as *const u8,
+        ) {
+            return None;
+        }
+        Some(start)
+    }
+}
+
+/// Удаляет файл по имени: слот таблицы обнуляется, блоки
+/// освобождаются, таблица и битовая карта пишутся на диск.
+/// false = файла нет (или ошибка записи).
+pub unsafe fn ofs_delete(name: &[u8]) -> bool {
+    unsafe {
+        let i = match ofs_find(name) {
+            Some(i) => i,
+            None => return false,
+        };
+        let start = entry_start(i);
+        let have = (entry_size(i) + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        for b in 0..have {
+            bitmap_set_bit(start + b, false);
+        }
+        for w in 0..32usize {
+            TABLE_BUF[i * 32 + w] = 0;
+        }
+        if !ata::ata_write_sectors(
+            TABLE_LBA,
+            TABLE_SECT as u8,
+            core::ptr::addr_of!(TABLE_BUF) as *const u8,
+        ) {
+            return false;
+        }
+        if !ata::ata_write_sectors(
+            BITMAP_LBA,
+            BITMAP_SECT as u8,
+            core::ptr::addr_of!(BITMAP_BUF) as *const u8,
+        ) {
+            return false;
+        }
+        true
+    }
 }
