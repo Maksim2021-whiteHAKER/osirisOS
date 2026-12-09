@@ -1,9 +1,12 @@
-// osiris-kernel/src/main.rs - этап 16b: парсер ОФС (суперблок,
-// таблица файлов, битмап, чтение файла) + регрессия 15c/16a.
+// osiris-kernel/src/main.rs - этап 16c: клавиатура (polling) +
+// редактор в ядре (порт edit.c этапа 14) + регрессия 15c/16a/16b.
 // Ожидаемый вывод в QEMU:
 //   15c: kucha 7/7 OK
 //   16a: ata 3/3 OK
-//   16b: ofs 4/4 OK + ls 5 файлов + содержимое привет.txt
+//   16b: ofs 4/4 OK (ls 5 файлов + привет.txt на экране)
+//   16c: 3/3 OK (kbd декодер, буфер, отрисовка)
+//   затем редактор с привет.txt: ввод, стрелки, Ins = ВСТ/ЗАМ,
+//   Caps Lock = рус/лат, Esc-меню (Q/й - выход; S/ы - заглушка 16d)
 #![no_std]
 #![no_main]
 // alloc_error_handler на свежем Rust (>= 1.68) не нужен - есть
@@ -13,6 +16,8 @@
 extern crate alloc;
 mod allocator;
 mod ata;
+mod editor;
+mod kbd;
 mod ofs;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -127,6 +132,18 @@ fn kputs_cp866(bytes: &[u8]) {
     for &b in bytes {
         kputc(b, ATTR_DEF);
     }
+}
+
+/// UTF-8 строку исходника -> CP866 на экран (русский интерфейс).
+fn kputs_utf8(s: &str) {
+    let mut out = [0u8; 160];
+    let n = ofs::utf8_to_cp866(s.as_bytes(), &mut out);
+    kputs_cp866(&out[..n]);
+}
+
+/// Прямая установка позиции вывода (для строк редактора).
+fn kgoto(row: usize, col: usize) {
+    unsafe { CUR = row * COLS + col };
 }
 
 // ---------- тесты кучи (15c, без изменений) ----------
@@ -347,7 +364,7 @@ fn tests_16a() -> bool {
     ok == 3
 }
 
-// ---------- тесты ОФС (16b) ----------
+// ---------- тесты ОФС (16b, без изменений) ----------
 
 // буфер сектора под содержимое файла
 static mut FILE_BUF: [u16; 256] = [0; 256];
@@ -488,6 +505,173 @@ fn tests_16b() -> bool {
     ok == 4
 }
 
+// ---------- тесты клавиатуры и редактора (16c) ----------
+
+fn tests_16c() -> bool {
+    let mut ok = 0usize;
+
+    // t1: декодер - таблицы этапа 14, CapsLock = РУС/ЛАТ
+    let mut good = kbd::kbd_read_key() == 0; // пустой контроллер -> 0
+    good = good && kbd::scancode_to_char(0x2C) == b'z' as i32;
+    kbd::scancode_to_char(0x3A); // Caps -> русская
+    good = good
+        && kbd::is_rus()
+        && kbd::scancode_to_char(0x2C) == 0xEF // я
+        && kbd::scancode_to_char(0x10) == 0xA9; // й
+    good = good && kbd::scancode_to_char(0x2A) == 0; // Shift вниз
+    good = good && kbd::scancode_to_char(0x04) == 0xFC; // Shift+3 = №
+    good = good && kbd::scancode_to_char(0xAA) == 0; // Shift вверх
+    good = good && kbd::scancode_to_char(0x3A) == kbd::KEY_CAPS_LOCK; // Caps -> лат
+    good = good && !kbd::is_rus() && kbd::scancode_to_char(0x2C) == b'z' as i32;
+    // спецклавиши
+    good = good
+        && kbd::scancode_to_char(0x48) == kbd::KEY_UP
+        && kbd::scancode_to_char(0x4B) == kbd::KEY_LEFT
+        && kbd::scancode_to_char(0x4D) == kbd::KEY_RIGHT
+        && kbd::scancode_to_char(0x50) == kbd::KEY_DOWN
+        && kbd::scancode_to_char(0x52) == kbd::KEY_INSERT
+        && kbd::scancode_to_char(0x53) == kbd::KEY_DELETE
+        && kbd::scancode_to_char(0x47) == kbd::KEY_HOME
+        && kbd::scancode_to_char(0x4F) == kbd::KEY_END;
+    if good {
+        ok += 1;
+        kputs_c("[16c] t1 kbd OK: z/ya, Caps=rus/lat, strelki\n", ATTR_OK);
+    } else {
+        kputs_c("[16c] t1 kbd FAIL\n", ATTR_ERR);
+    }
+
+    // t2: файл в буфере редактора (привет.txt, блок 13)
+    let rd =
+        unsafe { ofs::ofs_read_file(13, 51, core::ptr::addr_of_mut!(FILE_BUF) as *mut u8, 512) };
+    let mut bytes = [0u8; 51];
+    for j in 0..51usize {
+        bytes[j] = unsafe { file_byte(j) };
+    }
+    let mut d = editor::EdDoc::open(&bytes);
+    // 51 байт, 3 строки: 2 текстовые + пустая после финального '\n'
+    let good = rd && d.doc.len() == 51 && d.line_count() == 3;
+    if good {
+        ok += 1;
+        kputs_c("[16c] t2 bufer OK: privet.txt 51 bayt\n", ATTR_OK);
+    } else {
+        kputs_c("[16c] t2 bufer FAIL\n", ATTR_ERR);
+    }
+
+    // t3: отрисовка - '\r' невидим, окно и курсор на месте
+    let rows = d.visible_rows();
+    let good = rows.len() == editor::TEXT_ROWS
+        && rows[0][..] == WANT_CONTENT[0..14]   // "Привет из ОФС!"
+        && rows[1][..] == WANT_CONTENT[16..49]  // "Файловая система ОСИРИС работает."
+        && rows[2].is_empty()                   // хвостовая пустая строка
+        && d.cursor_pos() == (1, 0);
+    if good {
+        ok += 1;
+        kputs_c("[16c] t3 otrisovka OK: \\r nevidim, kursor (1,0)\n", ATTR_OK);
+    } else {
+        kputs_c("[16c] t3 otrisovka FAIL\n", ATTR_ERR);
+    }
+
+    ok == 3
+}
+
+// ---------- интерактивный редактор ----------
+
+fn draw_editor(d: &mut editor::EdDoc, hint: &str) {
+    kclear();
+    // шапка (строка 0)
+    kgoto(0, 0);
+    kputs_utf8("Осирис-редактор: привет.txt   Esc-меню\n");
+
+    // текст (строки 1..22)
+    let rows = d.visible_rows();
+    for (r, line) in rows.iter().enumerate() {
+        let row = 1 + r;
+        for c in 0..editor::SCR_W {
+            let ch = if c < line.len() { line[c] } else { b' ' };
+            put_cell(row * COLS + c, ch, ATTR_DEF);
+        }
+    }
+
+    // статус (строка 23)
+    let (row, col) = d.cursor_pos();
+    kgoto(23, 0);
+    if d.insert_mode {
+        kputs_utf8("[ВСТАВКА]");
+    } else {
+        kputs_utf8("[ЗАМЕНА]");
+    }
+    kputs_utf8(if kbd::is_rus() { " [Рус]" } else { " [Лат]" });
+    kputs_utf8(" [");
+    kputdec(d.doc.len());
+    kputs_utf8(" байт] ");
+    kputs_utf8(hint);
+
+    // подсказка (строка 24)
+    kgoto(24, 0);
+    kputs_utf8("Ins-режим  Caps Lock-рус/англ  Стрелки/Home/End/Bksp/Del  Esc-меню");
+
+    // аппаратный курсор
+    editor::hw_cursor(row * COLS + col);
+}
+
+/// Открывает привет.txt из ОФС (блок 13) и крутит цикл ввода.
+/// Возвращает true, если документ менялся (для прощального экрана).
+fn run_editor() -> bool {
+    kbd::set_rus(false); // редактор стартует по-английски (как этап 14)
+
+    // чтение файла из ОФС: привет.txt = блок 13, 51 байт (см. 16b t2/t4)
+    let mut bytes = [0u8; 512];
+    let rd = unsafe { ofs::ofs_read_file(13, 51, bytes.as_mut_ptr(), 512) };
+    let mut d = if rd {
+        editor::EdDoc::open(&bytes[..51])
+    } else {
+        editor::EdDoc::new() // файл не читается - пустой документ
+    };
+
+    draw_editor(&mut d, "");
+    loop {
+        let k = kbd::kbd_read_key();
+        if k == 0 {
+            continue; // опрос без IDT: busy-loop, как os_read_key в edit.c
+        }
+        if k == kbd::KEY_ESC {
+            draw_editor(
+                &mut d,
+                "Esc: S/ы - сохранить (этап 16d), Q/й - выйти, другая - работа",
+            );
+            loop {
+                let m = kbd::kbd_read_key();
+                if m == 0 {
+                    continue;
+                }
+                if m == b'q' as i32 || m == b'Q' as i32 || m == 0xA9 {
+                    // выйти без сохранения
+                    return d.modified;
+                }
+                if m == b's' as i32 || m == b'S' as i32 || m == 0xEB {
+                    // сохранение в ОФС - этап 16d (ata_write + запись таблицы)
+                    draw_editor(
+                        &mut d,
+                        "сохранение - этап 16d, документ пока только в памяти (любая клавиша)",
+                    );
+                    loop {
+                        let w = kbd::kbd_read_key();
+                        if w != 0 {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                break; // другая клавиша - продолжить работу
+            }
+            draw_editor(&mut d, "");
+            continue;
+        }
+        d.key(k);
+        draw_editor(&mut d, "");
+    }
+}
+
 // ---------- точка входа ----------
 
 #[no_mangle]
@@ -496,7 +680,7 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 16b: OFS + ATA-PIO + kucha\n");
+    kputs("OSIRIS 16c: kbd + redaktor + OFS + ATA-PIO + kucha\n");
 
     // --- куча (15c) ---
     let ok0 = t0_alloc_crates();
@@ -520,11 +704,31 @@ pub extern "C" fn _start() -> ! {
 
     // --- ОФС (16b) ---
     let okofs = tests_16b();
-    kputs("\n");
     kputs_c(
         if okofs { "16b: ofs 4/4 OK\n" } else { "16b: ofs FAIL - sm. stroki vyshe\n" },
         if okofs { ATTR_OK } else { ATTR_ERR },
     );
+
+    // --- клавиатура + редактор (16c) ---
+    let ok16c = tests_16c();
+    kputs_c(
+        if ok16c { "16c: 3/3 OK, redaktor zapuskaetsya\n" } else { "16c: FAIL - sm. stroki vyshe\n" },
+        if ok16c { ATTR_OK } else { ATTR_ERR },
+    );
+
+    // --- интерактивный редактор (привет.txt) ---
+    let changed = run_editor();
+
+    kclear();
+    kputs_utf8("Редактор закрыт - ядро живо (16c завершён)\n");
+    if changed {
+        kputs_utf8("Документ менялся - сохранение в ОФС появится в 16d\n");
+    }
+    kputs("kucha: ");
+    kputdec(allocator::heap_allocations());
+    kputs(" alloc, svobodno ");
+    kputdec(allocator::heap_free());
+    kputs(" bayt\n");
 
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
