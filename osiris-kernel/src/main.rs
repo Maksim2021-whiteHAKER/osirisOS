@@ -1,8 +1,10 @@
-// osiris-kernel/src/main.rs - этап 17a: ring 3 + ABI v3.
-// Ядро впервые опускается в КОЛЬЦО 3: свои GDT/TSS/IDT, syscall-гейт
-// INT 0x30 (DPL3), запуск программ из ОФС через iretq-трамплин,
-// обработка падений ("программа упала, ядро живо" - критерий
-// дорожной карты, стадия 13). ABI v3 = слоты 0..12 этапа 14 + 13.
+// osiris-kernel/src/main.rs - этап 17b: оболочка + запуск файлов.
+// После авто-тестов ядро НЕ останавливается в hlt, а даёт промпт
+// osiris>: ls/run/edit/type/del/kucha/cls/ver/help. `run` запускает
+// ЛЮБОЙ файл ОФС в кольце 3 (путь 17a: чтение по имени ->
+// user::launch), падение программы возвращает ядро в промпт.
+// Имена с клавиатуры приходят в CP866 (декодер 16c) ->
+// ofs::cp866_to_utf8 -> таблица ОФС (хранит имена в UTF-8).
 //
 // Ожидаемый вывод в QEMU:
 //   [17a] t1 GDT/IDT/TSS OK: str 0x28, sgdt/sidt nashe
@@ -13,7 +15,9 @@
 //   16d: 3/3 OK (запись ATA, создать/вырастить/ужать/удалить)
 //   [17a] t2: ring3.bin в КОЛЬЦЕ 3 (вывод программы, Enter, exit 42)
 //   [17a] t3: привет.txt как код -> ПРОГРАММА ПАЛА, ядро живо
-//   затем редактор привет.txt как в 16d.
+//   17a: ring 3 3/3 OK (zashchita, ABI, izolyaciya)
+//   17b: obolochka gotova (help - komandy)
+//   osiris> _
 //
 // ВАЖНО: диск теперь живой (16d) - привет.txt меняется редактором,
 // поэтому тесты 16b/16c/16d НЕ сравнивают байты с эталоном, а
@@ -39,6 +43,9 @@ use core::panic::PanicInfo;
 
 /// Заголовок ядра: stage2 читает 16 байт @ LBA 16 и делает jmp [0x20008].
 /// size @4 пропатчит deploy.ps1.
+/// 17c-фикс: вход через user::asm_start - stage2 отдаёт управление
+/// со своим невыровненным RSP, из-за чего первый movaps в Rust-коде
+/// ловил #GP(0). asm_start переключает ядро на СВОЙ выровненный стек.
 #[repr(C)]
 pub struct KernelHeader {
     pub magic: u32,
@@ -52,7 +59,7 @@ pub struct KernelHeader {
 static HEADER: KernelHeader = KernelHeader {
     magic: 0x5349524F, // "OSIR" LE
     size: 0,
-    entry_point: _start,
+    entry_point: user::asm_start,
 };
 
 // ---------- VGA: курсорный вывод с прокруткой ----------
@@ -79,6 +86,8 @@ fn kclear() {
         put_cell(i, b' ', ATTR_DEF);
     }
     unsafe { CUR = 0 };
+    editor::hw_cursor(0);
+    put_cell(2, b'2', 0x0F); // 17c-диагностика: "2" = kclear дошёл
 }
 
 fn kscroll() {
@@ -110,6 +119,9 @@ fn kputc(c: u8, attr: u8) {
             kscroll();
             CUR = (ROWS - 1) * COLS;
         }
+        // 17c: мигающий курсор всегда на месте вывода (иначе после
+        // слота 11 ring 3 он "залипает" на чужой позиции)
+        editor::hw_cursor(CUR);
     }
 }
 
@@ -120,6 +132,7 @@ fn kputs_c(s: &str, attr: u8) {
 }
 
 fn kputs(s: &str) {
+    put_cell(4, b'3', 0x0F); // 17c-диагностика: "3" = kputs жив
     kputs_c(s, ATTR_DEF);
 }
 
@@ -177,7 +190,10 @@ fn kputs_utf8(s: &str) {
 
 /// Прямая установка позиции вывода (для строк редактора).
 fn kgoto(row: usize, col: usize) {
-    unsafe { CUR = row * COLS + col };
+    unsafe {
+        CUR = row * COLS + col;
+        editor::hw_cursor(CUR); // 17c: синхронно с аппаратным
+    }
 }
 
 // ---------- ScreenApi: слоты печати для user.rs (17a) ----------
@@ -876,15 +892,22 @@ fn tests_16d() -> bool {
 
 // ---------- тесты ring 3 (17a) ----------
 
-/// Читает файл из ОФС в Vec (для запуска в ring 3).
-unsafe fn read_ofs_file(name: &str) -> Option<Vec<u8>> {
-    let i = ofs::ofs_find(name.as_bytes())?;
+/// Читает файл из ОФС в Vec (для запуска в ring 3). Гард кучи (17b):
+/// буфер живёт в куче 64 КиБ - файл больше свободной кучи -> None
+/// (иначе OOM-паника ядра на Vec::resize; в 17a файлы были малы и
+/// путь не срабатывал, оболочка `run` добирается до любых файлов).
+unsafe fn read_ofs_file(name: &[u8]) -> Option<Vec<u8>> {
+    let i = ofs::ofs_find(name)?;
     let size = ofs::entry_size(i) as usize;
     if size == 0 || size as u64 > user::PROG_MAX {
         return None;
     }
+    let buf_len = ((size + 511) / 512) * 512;
+    if buf_len > allocator::heap_free() {
+        return None;
+    }
     let mut v: Vec<u8> = Vec::new();
-    v.resize(((size + 511) / 512) * 512, 0);
+    v.resize(buf_len, 0);
     if unsafe { ofs::ofs_read_file(ofs::entry_start(i), size as u32, v.as_mut_ptr(), v.len()) } {
         v.truncate(size);
         Some(v)
@@ -899,13 +922,14 @@ fn tests_17a() -> (bool, bool) {
     kputs_c("[17a] t2: zapusk ring3.bin v ring 3...\n", ATTR_DEF);
     kbd::set_rus(false);
     let mut ok = true;
-    let bytes = match unsafe { read_ofs_file(NAME_RING3) } {
+    let bytes = match unsafe { read_ofs_file(NAME_RING3.as_bytes()) } {
         Some(b) => b,
         None => {
             kputs_c("[17a] t2 FAIL: ring3.bin ne chitayetsya\n", ATTR_ERR);
             return (false, false);
         }
     };
+    user::set_launch_base(unsafe { CUR });
     let r = unsafe { user::launch(&bytes) };
     match r {
         user::LaunchResult::Exited(42) => {
@@ -943,7 +967,7 @@ fn tests_17a() -> (bool, bool) {
     // падение программы при ЖИВОМ ядре
     kputs_c("[17a] t3: privet.txt kak kod - ozhidayetsya padenie...\n", ATTR_DEF);
     let ok3;
-    let bytes = match unsafe { read_ofs_file(NAME_PRIVET) } {
+    let bytes = match unsafe { read_ofs_file(NAME_PRIVET.as_bytes()) } {
         Some(b) => b,
         None => {
             kputs_c("[17a] t3 FAIL: privet.txt ne chitayetsya\n", ATTR_ERR);
@@ -953,15 +977,7 @@ fn tests_17a() -> (bool, bool) {
     let r = unsafe { user::launch(&bytes) };
     match r {
         user::LaunchResult::Faulted(v, err, rip) => {
-            kputs_utf8("Программа упала (исключение ");
-            kputdec(v as usize);
-            kputs(" - ");
-            kputs(user::fault_name(v));
-            kputs(", err ");
-            kputhex(err as usize);
-            kputs(", rip ");
-            kputhex(rip as usize);
-            kputs_utf8("), ядро живо\n");
+            print_fault(v, err, rip);
             kputs_c("[17a] t3 zashchita OK: danuue kak kod ne valit yadro\n", ATTR_OK);
             ok3 = true;
         }
@@ -989,11 +1005,13 @@ fn tests_17a() -> (bool, bool) {
 
 // ---------- интерактивный редактор ----------
 
-fn draw_editor(d: &mut editor::EdDoc, hint: &str) {
+fn draw_editor(d: &mut editor::EdDoc, hint: &str, title: &[u8]) {
     kclear();
-    // шапка (строка 0)
+    // шапка (строка 0): имя файла передаёт оболочка (CP866)
     kgoto(0, 0);
-    kputs_utf8("Осирис-редактор: привет.txt   Esc-меню\n");
+    kputs_utf8("Осирис-редактор: ");
+    kputs_cp866(title);
+    kputs_utf8("   Esc-меню\n");
 
     // текст (строки 1..22)
     let rows = d.visible_rows();
@@ -1027,15 +1045,17 @@ fn draw_editor(d: &mut editor::EdDoc, hint: &str) {
     editor::hw_cursor(row * COLS + col);
 }
 
-/// Открывает привет.txt из ОФС (по имени, блок берётся из таблицы)
-/// и крутит цикл ввода. Возвращает (есть несохранённые правки,
-/// число сохранений за сеанс).
-fn run_editor() -> (bool, usize) {
+/// Открывает файл из ОФС (по имени, блок берётся из таблицы) и крутит
+/// цикл ввода. name - UTF-8 имя (ofs_find/ofs_save_file), title -
+/// CP866 имя для шапки. Файла нет -> пустой документ (сохранение
+/// создаст запись). Возвращает (есть несохранённые правки, число
+/// сохранений за сеанс).
+fn run_editor(name: &[u8], title: &[u8]) -> (bool, usize) {
     kbd::set_rus(false); // редактор стартует по-английски (как этап 14)
 
     // чтение файла из ОФС по имени (16d: не хардкод блока)
     let mut d = editor::EdDoc::new();
-    if let Some(i) = ofs::ofs_find(NAME_PRIVET.as_bytes()) {
+    if let Some(i) = ofs::ofs_find(name) {
         let size = ofs::entry_size(i) as usize;
         let start = ofs::entry_start(i);
         if size <= editor::ED_CAP {
@@ -1048,14 +1068,14 @@ fn run_editor() -> (bool, usize) {
     }
 
     let mut saves = 0usize;
-    draw_editor(&mut d, "");
+    draw_editor(&mut d, "", title);
     loop {
         let k = kbd::kbd_read_key();
         if k == 0 {
             continue; // опрос без IDT: busy-loop, как os_read_key в edit.c
         }
         if k == kbd::KEY_ESC {
-            draw_editor(&mut d, "Esc: S/ы - сохранить в ОФС, Q/й - выйти без сохранения");
+            draw_editor(&mut d, "Esc: S/ы - сохранить в ОФС, Q/й - выйти без сохранения", title);
             loop {
                 let m = kbd::kbd_read_key();
                 if m == 0 {
@@ -1067,9 +1087,7 @@ fn run_editor() -> (bool, usize) {
                 }
                 if m == b's' as i32 || m == b'S' as i32 || m == 0xEB {
                     // СОХРАНИТЬ: документ (CP866) -> ОФС, метаданные на диск
-                    match unsafe {
-                        ofs::ofs_save_file(NAME_PRIVET.as_bytes(), d.doc.as_ptr(), d.doc.len())
-                    } {
+                    match unsafe { ofs::ofs_save_file(name, d.doc.as_ptr(), d.doc.len()) } {
                         Some(start) => {
                             d.mark_saved();
                             saves += 1;
@@ -1078,10 +1096,10 @@ fn run_editor() -> (bool, usize) {
                                 d.doc.len(),
                                 start
                             );
-                            draw_editor(&mut d, &msg);
+                            draw_editor(&mut d, &msg, title);
                         }
                         None => {
-                            draw_editor(&mut d, "ОШИБКА сохранения в ОФС (любая клавиша)");
+                            draw_editor(&mut d, "ОШИБКА сохранения в ОФС (любая клавиша)", title);
                         }
                     }
                     loop {
@@ -1094,11 +1112,441 @@ fn run_editor() -> (bool, usize) {
                 }
                 break; // другая клавиша - продолжить работу
             }
-            draw_editor(&mut d, "");
+            draw_editor(&mut d, "", title);
             continue;
         }
         d.key(k);
-        draw_editor(&mut d, "");
+        draw_editor(&mut d, "", title);
+    }
+}
+
+// ---------- оболочка (17b) ----------
+
+const LINE_CAP: usize = 60;
+
+/// Дамп падения программы (общий для t3 и оболочки).
+fn print_fault(v: u64, err: u64, rip: u64) {
+    kputs_utf8("Программа упала (исключение ");
+    kputdec(v as usize);
+    kputs(" - ");
+    kputs(user::fault_name(v));
+    kputs(", err ");
+    kputhex(err as usize);
+    kputs(", rip ");
+    kputhex(rip as usize);
+    kputs_utf8("), ядро живо\n");
+}
+
+/// Строка с клавиатуры: опрос kbd (без прерываний), эхо на экран,
+/// Backspace стирает символ. Enter (или переполнение) -> длина.
+/// Печатные байты приходят как CP866 (декодер 16c).
+/// Ввод строки с редактированием (17c): позиция вставки cur 0..=n,
+/// стрелки Left/Right/Home/End/Del, backspace - всё с живым
+/// аппаратным курсором (мигающий всегда на месте вставки).
+/// Стартовая позиция на экране = CUR на входе (хвост промпта).
+fn read_line(buf: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let mut cur = 0usize;
+    let start = unsafe { CUR };
+    loop {
+        let k = kbd::kbd_read_key();
+        if k == 0 {
+            continue;
+        }
+        if k == kbd::KEY_ENTER {
+            unsafe {
+                CUR = start + n;
+                clr_eol();
+                editor::hw_cursor(CUR);
+            }
+            return n;
+        }
+        if k == kbd::KEY_BACKSPACE {
+            if cur > 0 {
+                for i in cur - 1..n {
+                    buf[i] = buf[i + 1];
+                }
+                n -= 1;
+                cur -= 1;
+                redraw_line(start, buf, n, cur);
+            }
+            continue;
+        }
+        if k == kbd::KEY_LEFT && cur > 0 {
+            cur -= 1;
+            unsafe {
+                CUR = start + cur;
+                editor::hw_cursor(CUR);
+            }
+            continue;
+        }
+        if k == kbd::KEY_RIGHT && cur < n {
+            cur += 1;
+            unsafe {
+                CUR = start + cur;
+                editor::hw_cursor(CUR);
+            }
+            continue;
+        }
+        if k == kbd::KEY_HOME {
+            cur = 0;
+            unsafe {
+                CUR = start;
+                editor::hw_cursor(CUR);
+            }
+            continue;
+        }
+        if k == kbd::KEY_END {
+            cur = n;
+            unsafe {
+                CUR = start + n;
+                editor::hw_cursor(CUR);
+            }
+            continue;
+        }
+        if k == kbd::KEY_DELETE && cur < n {
+            for i in cur..n - 1 {
+                buf[i] = buf[i + 1];
+            }
+            n -= 1;
+            redraw_line(start, buf, n, cur);
+            continue;
+        }
+        // печатаемый символ: ВСТАВКА на позицию cur (редактирование
+        // середины строки), затирание хвоста за n - пробелом
+        if k > 0 && n < buf.len() {
+            for i in (cur..n).rev() {
+                buf[i + 1] = buf[i];
+            }
+            buf[cur] = k as u8;
+            n += 1;
+            cur += 1;
+            redraw_line(start, buf, n, cur);
+        }
+    }
+}
+
+/// Стирает ячейки экрана от CUR до конца текущей строки (пробелы),
+/// не трогая CUR и аппаратный курсор. Гасит "визуальный мусор":
+/// остатки более длинных строк (эхо, вывод программ) справа.
+fn clr_eol() {
+    unsafe {
+        let row = CUR / COLS;
+        let c0 = CUR % COLS;
+        for c in c0..COLS {
+            put_cell(row * COLS + c, b' ', ATTR_DEF);
+        }
+    }
+}
+
+/// Перерисовка введённой строки от start: n символов, хвост строки
+/// экрана ЗАТИРАЕТСЯ ДО КОНЦА (не один пробел: иначе остатки более
+/// длинных прошлых строк выглядят живым текстом, которого в буфере
+/// нет), аппаратный курсор - на позицию вставки cur.
+fn redraw_line(start: usize, buf: &[u8], n: usize, cur: usize) {
+    unsafe {
+        let last = COLS * ROWS;
+        let row_end = ((start / COLS + 1) * COLS).min(last);
+        for i in 0..n {
+            if start + i >= last {
+                break;
+            }
+            put_cell(start + i, buf[i], ATTR_DEF);
+        }
+        for i in start + n..row_end {
+            put_cell(i, b' ', ATTR_DEF);
+        }
+        CUR = start + cur;
+        editor::hw_cursor(CUR);
+    }
+}
+
+fn cmd_help() {
+    kputs_utf8("команды:\n");
+    kputs_utf8("  ls            список файлов ОФС\n");
+    kputs_utf8("  run <файл>    запустить программу в ring 3\n");
+    kputs_utf8("  edit <файл>   редактор (без имени - привет.txt)\n");
+    kputs_utf8("  type <файл>   показать содержимое файла\n");
+    kputs_utf8("  del <файл>    удалить файл\n");
+    kputs_utf8("  kucha         куча + свободные блоки ОФС\n");
+    kputs_utf8("  cls           очистить экран\n");
+    kputs_utf8("  ver           версия\n");
+    kputs_utf8("  help          эта справка\n");
+}
+
+fn cmd_ls() {
+    let mut count = 0usize;
+    for i in 0..ofs::TABLE_ENTRIES {
+        if ofs::entry_flags(i) != ofs::FLAG_FILE {
+            continue;
+        }
+        let mut nm = [0u8; 48];
+        let len = ofs::entry_name(i, &mut nm);
+        let mut nm8 = [0u8; 48];
+        let n8 = ofs::utf8_to_cp866(&nm[..len], &mut nm8);
+        kputs_cp866(&nm8[..n8]);
+        let mut pad = n8;
+        while pad < 14 {
+            kputc(b' ', ATTR_DEF);
+            pad += 1;
+        }
+        kputdec(ofs::entry_size(i) as usize);
+        kputs(" bayt, blok ");
+        kputdec(ofs::entry_start(i) as usize);
+        kputs("\n");
+        count += 1;
+    }
+    kputs_utf8("файлов: ");
+    kputdec(count);
+    kputs("\n");
+}
+
+/// run <файл>: ЛЮБОЙ файл ОФС в кольце 3. Возврат в промпт после
+/// выхода/падения - клавиатура переживает ring 3 (проверка на живой
+/// нитке: следующая команда набирается уже после запуска).
+fn cmd_run(arg: &[u8]) {
+    if arg.is_empty() {
+        kputs_utf8("использование: run <файл> (ls - список)\n");
+        return;
+    }
+    let name = match ofs::arg_to_name(arg) {
+        Some(n) => n,
+        None => {
+            kputs_utf8("имя пустое или длиннее 47 байт\n");
+            return;
+        }
+    };
+    // предварительные гарды - с понятными сообщениями (точные те же,
+    // что внутри read_ofs_file)
+    let i = match ofs::ofs_find(&name) {
+        Some(i) => i,
+        None => {
+            kputs_utf8("файл не найден: ");
+            kputs_cp866(arg);
+            kputs("\n");
+            return;
+        }
+    };
+    let size = ofs::entry_size(i);
+    let buf_len = ((size + 511) / 512) * 512;
+    if size == 0 {
+        kputs_utf8("пустой файл - запускать нечего\n");
+        return;
+    }
+    if size as u64 > user::PROG_MAX || buf_len as usize > allocator::heap_free() {
+        kputs_utf8("файл слишком большой для запуска (лимит кучи/программы)\n");
+        return;
+    }
+    let bytes = match unsafe { read_ofs_file(&name) } {
+        Some(b) => b,
+        None => {
+            kputs_utf8("ошибка чтения с диска\n");
+            return;
+        }
+    };
+    kbd::set_rus(false);
+    // 17c: граница слота set_cursor - стартовая позиция программы
+    user::set_launch_base(unsafe { CUR });
+    let r = unsafe { user::launch(&bytes) };
+    match r {
+        user::LaunchResult::Exited(code) => {
+            kputs_utf8("программа завершена, код ");
+            kputdec(code as usize);
+            kputs_utf8(", ядро живо\n");
+        }
+        user::LaunchResult::Faulted(v, err, rip) => print_fault(v, err, rip),
+        user::LaunchResult::Killed(slot, addr) => {
+            kputs_utf8("программа убита ядром (слот ");
+            kputdec(slot as usize);
+            kputs(", адрес ");
+            kputhex(addr as usize);
+            kputs_utf8("), ядро живо\n");
+        }
+        user::LaunchResult::NotLoaded(w) => {
+            kputs_utf8("не запущена: ");
+            kputs(w);
+            kputs("\n");
+        }
+    }
+}
+
+/// edit <файл>: редактор на любом файле (без имени - привет.txt,
+/// как в 17a); файла нет - пустой документ, сохранение создаст запись.
+fn cmd_edit(arg: &[u8]) {
+    let (name, title_cp): (Vec<u8>, Vec<u8>) = if arg.is_empty() {
+        (
+            NAME_PRIVET.as_bytes().to_vec(),
+            NAME_PRIVET.as_bytes().to_vec(),
+        )
+    } else {
+        match ofs::arg_to_name(arg) {
+            Some(n) => (n, arg.to_vec()),
+            None => {
+                kputs_utf8("имя пустое или длиннее 47 байт\n");
+                return;
+            }
+        }
+    };
+    if let Some(i) = ofs::ofs_find(&name) {
+        if ofs::entry_size(i) as usize > editor::ED_CAP {
+            kputs_utf8("файл больше 16384 байт - редактор не откроет (type - посмотреть)\n");
+            return;
+        }
+    }
+    let mut title = title_cp.clone();
+    if ofs::ofs_find(&name).is_none() {
+        let mut suf = [0u8; 16];
+        let sn = ofs::utf8_to_cp866(" (новый)".as_bytes(), &mut suf);
+        title.extend_from_slice(&suf[..sn]);
+    }
+    let (changed, saves) = run_editor(&name, &title);
+    kputs_utf8("редактор закрыт: сохранений ");
+    kputdec(saves);
+    if changed {
+        kputs_utf8(", были несохранённые правки");
+    }
+    kputs("\n");
+}
+
+/// type <файл>: содержимое на экран (CP866 как есть, \r скрыт),
+/// большие файлы - первые 16384 байт.
+fn cmd_type(arg: &[u8]) {
+    if arg.is_empty() {
+        kputs_utf8("использование: type <файл> (ls - список)\n");
+        return;
+    }
+    let name = match ofs::arg_to_name(arg) {
+        Some(n) => n,
+        None => {
+            kputs_utf8("имя пустое или длиннее 47 байт\n");
+            return;
+        }
+    };
+    let i = match ofs::ofs_find(&name) {
+        Some(i) => i,
+        None => {
+            kputs_utf8("файл не найден: ");
+            kputs_cp866(arg);
+            kputs("\n");
+            return;
+        }
+    };
+    let size = ofs::entry_size(i) as usize;
+    let show = if size > editor::ED_CAP { editor::ED_CAP } else { size };
+    let mut buf: Vec<u8> = Vec::new();
+    buf.resize(((show + 511) / 512) * 512, 0);
+    if !unsafe { ofs::ofs_read_file(ofs::entry_start(i), show as u32, buf.as_mut_ptr(), buf.len()) } {
+        kputs_utf8("ошибка чтения с диска\n");
+        return;
+    }
+    for &b in &buf[..show] {
+        match b {
+            b'\r' => {}
+            b => kputc(b, ATTR_DEF),
+        }
+    }
+    if show < size {
+        kputs_utf8("\n(показаны первые ");
+        kputdec(show);
+        kputs_utf8(" из ");
+        kputdec(size);
+        kputs_utf8(" байт)\n");
+    } else if size > 0 && buf[show - 1] != b'\n' {
+        kputc(b'\n', ATTR_DEF);
+    }
+}
+
+/// del <файл>: удаление записи и освобождение блоков (16d).
+fn cmd_del(arg: &[u8]) {
+    if arg.is_empty() {
+        kputs_utf8("использование: del <файл> (ls - список)\n");
+        return;
+    }
+    let name = match ofs::arg_to_name(arg) {
+        Some(n) => n,
+        None => {
+            kputs_utf8("имя пустое или длиннее 47 байт\n");
+            return;
+        }
+    };
+    if name == NAME_RING3.as_bytes() {
+        kputs_utf8("внимание: boot-тесты 16b/17a ожидают ring3.bin\n");
+    }
+    let used0 = ofs::bitmap_used();
+    if unsafe { ofs::ofs_delete(&name) } {
+        kputs_utf8("удалено: ");
+        kputs_cp866(arg);
+        kputs_utf8(", освобождено ");
+        kputdec((used0 - ofs::bitmap_used()) as usize);
+        kputs_utf8(" блок(ов)\n");
+    } else {
+        kputs_utf8("файл не найден: ");
+        kputs_cp866(arg);
+        kputs("\n");
+    }
+}
+
+fn cmd_kucha() {
+    kputs_utf8("куча: ");
+    kputdec(allocator::heap_allocations());
+    kputs(" alloc, svobodno ");
+    kputdec(allocator::heap_free());
+    kputs(" bayt\n");
+    let mut count = 0usize;
+    for i in 0..ofs::TABLE_ENTRIES {
+        if ofs::entry_flags(i) == ofs::FLAG_FILE {
+            count += 1;
+        }
+    }
+    let free = ofs::super_total_blocks() - ofs::bitmap_used();
+    kputs_utf8("ОФС: файлов ");
+    kputdec(count);
+    kputs_utf8(", свободно ");
+    kputdec(free as usize);
+    kputs_utf8(" из ");
+    kputdec(ofs::super_total_blocks() as usize);
+    kputs_utf8(" блоков\n");
+}
+
+fn cmd_ver() {
+    kputs_utf8("OSIRIS 64-bit, этап 17b: оболочка + запуск файлов ОФС в кольце 3\n");
+    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v3 17a\n");
+}
+
+/// Исполнение одной команды (cmd в нижнем регистре, до 8 байт).
+fn exec(line: &[u8]) {
+    let (cmd, arg) = ofs::split_cmd(line);
+    let n = if cmd.len() < 8 { cmd.len() } else { 8 };
+    let mut lc = [0u8; 8];
+    for i in 0..n {
+        lc[i] = cmd[i].to_ascii_lowercase();
+    }
+    match &lc[..n] {
+        b"" => {} // пустая строка - новый промпт
+        b"help" | b"?" => cmd_help(),
+        b"ls" => cmd_ls(),
+        b"run" => cmd_run(arg),
+        b"edit" => cmd_edit(arg),
+        b"type" | b"cat" => cmd_type(arg),
+        b"del" | b"rm" => cmd_del(arg),
+        b"kucha" | b"free" => cmd_kucha(),
+        b"cls" | b"clear" => kclear(),
+        b"ver" => cmd_ver(),
+        _ => kputs_utf8("нет такой команды (help - список)\n"),
+    }
+}
+
+/// Оболочка вместо финального hlt: промпт возвращается после каждой
+/// команды - в том числе после запусков ring 3 и редактора.
+fn shell() -> ! {
+    kputs_c("17b: obolochka gotova (help - komandy)\n", ATTR_OK);
+    let mut line = [0u8; LINE_CAP];
+    loop {
+        clr_eol(); // 17c: промпт всегда на чистой строке экрана
+        kputs_c("osiris>", ATTR_OK);
+        let n = read_line(&mut line);
+        kputc(b'\n', ATTR_DEF);
+        exec(&line[..n]);
     }
 }
 
@@ -1110,9 +1558,19 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 17a: ring 3 + ABI v3 (INT 0x30)\n");
+    kputs("OSIRIS 17b: obolochka + zapusk fajlov iz OFS (ring 3)\n");
 
-    // экран для слотов ABI - ДО защиты (дамп падения ядра уже работает)
+    // --- 17c-фикс: init_protection ДО set_screen_api! Stage2 входит с
+    // CR4.OSFXSR=0, и ПЕРВАЯ SSE-инструкция (Box::new в set_screen_api
+    // копирует структуру movups'ами) даёт #UD -> triple fault ещё до
+    // t1. Порядок "экран ДО защиты" больше не нужен: дамп падения
+    // ядра печатается через слоты, которые к моменту юзер-фолтов
+    // уже установлены, а init_protection (CR4+GDT/TSS/IDT) обязан
+    // идти как можно раньше. ---
+    let okprot = user::init_protection();
+    let oktables = user::tables_sane();
+
+    // экран для слотов ABI (SSE уже легален: OSFXSR включён выше)
     user::set_screen_api(user::ScreenApi {
         out_cp866: api_out_cp866,
         out_utf8: api_out_utf8,
@@ -1126,8 +1584,6 @@ pub extern "C" fn _start() -> ! {
 
     // --- 17a t1: GDT/TSS/IDT - ДО всех тестов: любое падение ядра
     // теперь дамп, а не перезагрузка ---
-    let okprot = user::init_protection();
-    let oktables = user::tables_sane();
     kputs_c("[17a] t1: ", if okprot { ATTR_OK } else { ATTR_ERR });
     kputs_c("init_protection=", if okprot { ATTR_OK } else { ATTR_ERR });
     kputc(b'0' + okprot as u8, if okprot { ATTR_OK } else { ATTR_ERR });
@@ -1192,52 +1648,14 @@ pub extern "C" fn _start() -> ! {
         if ok17a { ATTR_OK } else { ATTR_ERR },
     );
 
-    // --- интерактивный редактор (привет.txt, Esc-S пишет в ОФС) ---
-    let (changed, saves) = run_editor();
-
-    kclear();
-    kputs_utf8("Редактор закрыт - ядро живо (17a: ring 3 работает)\n");
-    if saves > 0 {
-        kputs_utf8("Сохранений в ОФС за сеанс: ");
-        kputdec(saves);
-        kputs("\n");
-    }
-    if changed {
-        kputs_utf8("Были несохранённые правки\n");
-    }
-    // доказательство записи: перечитываем привет.txt С ДИСКА
-    kputs_utf8("На диске сейчас (привет.txt):\n");
-    if let Some(i) = ofs::ofs_find(NAME_PRIVET.as_bytes()) {
-        let size = ofs::entry_size(i) as usize;
-        let start = ofs::entry_start(i);
-        if size > 0 && size <= editor::ED_CAP {
-            let mut buf: Vec<u8> = Vec::new();
-            buf.resize(((size + 511) / 512) * 512, 0);
-            if unsafe { ofs::ofs_read_file(start, size as u32, buf.as_mut_ptr(), buf.len()) } {
-                let shown = if size < 200 { size } else { 200 };
-                for &b in &buf[..shown] {
-                    match b {
-                        b'\r' => kputc(b' ', ATTR_DEF),
-                        b => kputc(b, ATTR_DEF),
-                    }
-                }
-                kputs("\n");
-            }
-        }
-    }
-    kputs("kucha: ");
-    kputdec(allocator::heap_allocations());
-    kputs(" alloc, svobodno ");
-    kputdec(allocator::heap_free());
-    kputs(" bayt\n");
-
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
-    }
+    // --- 17b: оболочка вместо финального экрана (hlt): редактор
+    //     доступен командой edit, промпт живёт после любого числа
+    //     запусков ring 3 ---
+    shell();
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
     let vga = 0xb8000 as *mut u8;
     let error_msg = b"KERNEL PANIC!";
     for (i, &byte) in error_msg.iter().enumerate() {
@@ -1246,6 +1664,21 @@ fn panic(_info: &PanicInfo) -> ! {
             *vga.offset(i as isize * 2 + 1) = 0x4F;
         }
     }
+    // 17b: детали паники в строку 2 - место (файл:строка) без
+    // аллокаций (Display у PanicInfo аллоцирует - в панике нельзя).
+    // Кейс 17b: выход за границу таблицы в kbd.rs лечился вслепую,
+    // пока место паники не видно; с этой строкой причина видна сразу.
+    kgoto(0, 2);
+    kputs("panic at ");
+    match info.location() {
+        Some(loc) => {
+            kputs(loc.file());
+            kputs(":");
+            kputdec(loc.line() as usize);
+        }
+        None => kputs("?"),
+    }
+    kputs("\n");
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
     }

@@ -29,7 +29,7 @@ pub struct EdDoc {
     pub cur: usize,        // позиция курсора: индекс в doc
     pub view_top: usize,   // номер первой видимой строки документа
     pub insert_mode: bool, // true = ВСТАВКА (Ins переключает)
-    pub modified: bool,    // были правки (16d: сохранение по Esc-S)
+    pub modified: bool,    // были правки (16d: сохранение по F5/Esc-S)
 }
 
 impl EdDoc {
@@ -55,11 +55,6 @@ impl EdDoc {
             d.doc.push(b);
         }
         d
-    }
-
-    /// Документ записан в ОФС (16d): флаг правок снимается.
-    pub fn mark_saved(&mut self) {
-        self.modified = false;
     }
 
     // ---------- геометрия строк (порт edit.c) ----------
@@ -279,6 +274,12 @@ impl EdDoc {
     /// Число строк документа (для статуса/тестов).
     pub fn line_count(&self) -> usize {
         self.line_of(self.doc.len()) + if self.doc.is_empty() { 0 } else { 1 }
+    }
+
+    /// 16d: файл успешно сохранён на диск - снять признак правок
+    /// (статусная строка и логика "не закрывать с потерями").
+    pub fn mark_saved(&mut self) {
+        self.modified = false;
     }
 }
 

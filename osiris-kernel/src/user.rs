@@ -1,3 +1,4 @@
+// osiris-kernel/src/user.rs
 // ============================================================
 // user.rs - ring 3 + ABI v3, этап 17a.
 // Первая настоящая защита ядра: пользовательские программы
@@ -97,7 +98,7 @@ pub const S_OFS_DELETE: u64 = 7; // (RBX=name) -> size/-1
 pub const S_OFS_FREE: u64 = 8; // () -> свободных блоков
 pub const S_UPTIME: u64 = 9; // () -> 0 (таймера в ядре нет)
 pub const S_READ_KEY: u64 = 10; // () -> контракт kbd_read_key
-pub const S_SET_CURSOR: u64 = 11; // (RBX=pos 0..1999)
+pub const S_SET_CURSOR: u64 = 11; // (RBX=pos 0..1999) - но не выше стартовой позиции программы
 pub const S_CLEAR: u64 = 12; // ()
 pub const S_EXIT: u64 = 13; // (RBX=код) - управление программе не вернётся
 
@@ -181,7 +182,13 @@ pub const GDT_BYTES: usize = GDT_LEN * 8; // 56, лимит = 55
 pub static mut GDT: [u64; GDT_LEN] = [0; GDT_LEN];
 
 /// 64-битный TSS (104 байта, лимит дескриптора 0x67).
-#[repr(C, align(8))]
+/// 17c-фикс: по спеке Intel RSP0 лежит на СМЕЩЕНИИ 4 (после u32
+/// reserved), а repr(C, align(8)) вставлял паддинг - CPU читал
+/// rsp0 с offset 4 как неканоничный мусор -> #SS(0) на каждом
+/// int 0x30 из кольца 3 (поймано в QEMU: unpacked = #SS,
+/// packed(4) = 430+ сискаллов). packed(4) даёт раскладку спеки:
+/// r1@0, rsp0@4, rsp1@12, rsp2@20, r2@28, ist1@32...
+#[repr(C, packed(4))]
 pub struct Tss64 {
     pub r1: u32,
     pub rsp0: u64,
@@ -404,6 +411,20 @@ pub struct ScreenApi {
 
 static mut SCR: Option<ScreenApi> = None;
 
+/// Позиция экрана в момент запуска программы (устанавливает main.rs
+/// перед user::launch). Слёт S_SET_CURSOR из ring 3 может ставить
+/// курсор только НА ЭТУ позицию и ниже - иначе программа переносит
+/// курсор оболочки в середину лога и весь следующий вывод печатает
+/// поверх напечатанного (мусор + двойные строки).
+pub static mut LAUNCH_BASE: usize = 0;
+
+/// Установить стартовую границу слота set_cursor перед запуском.
+pub fn set_launch_base(pos: usize) {
+    unsafe {
+        LAUNCH_BASE = pos;
+    }
+}
+
 static NO_SCR: ScreenApi = ScreenApi {
     out_cp866: |_| {},
     out_utf8: |_| {},
@@ -565,7 +586,11 @@ unsafe fn slot_result(fr: &mut Frame) -> u64 {
         S_READ_KEY => return kbd::kbd_read_key() as i64 as u64,
         S_SET_CURSOR => {
             let pos = if a > 1999 { 1999 } else { a as usize };
-            (scr().set_cursor)(pos);
+            // 17c: запрет переноса курсора выше стартовой позиции -
+            // вывод программы продолжается от её же вывода
+            if pos >= unsafe { core::ptr::addr_of!(LAUNCH_BASE).read() } {
+                (scr().set_cursor)(pos);
+            }
         }
         S_CLEAR => (scr().clear)(),
         S_EXIT => {
@@ -1112,6 +1137,48 @@ pub fn init_protection() -> bool {
         }
         lowlevel::load_gdt_asm();
         lowlevel::load_idt_asm();
+        // 17c-фикс: stage2 входит с CR4.OSFXSR=0 - первая SSE-инструкция
+        // Rust-кода (movups-копия Box::new в main) ловит #UD ещё до t1.
+        // Контекст FPU не переключается (программы без float), поэтому
+        // включение OSFXSR|OSXMMEXCPT здесь безопасно.
+        {
+            let mut cr4: u64 = 0;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            cr4 |= 0x600; // OSFXSR (bit 9) | OSXMMEXCPT (bit 10)
+            core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        }
+        // 17c-фикс: страницы. Контракт 17a - "PD[1] (0x200000-0x400000)
+        // - U/S, остальное supervisor" - обеспечивает STAGE2, но у части
+        // сборок stage2 лист supervisor (поймано в QEMU: e=0005 на
+        // первом же fetch). Гарантируем U/S на PML4[0]/PDPT[0]/PD[1]
+        // (права U/S - AND по всем уровням!) + сброс TLB перечитыванием
+        // CR3. Расщепка не нужна: весь PD[1] юзерский.
+        {
+            let mut cr3: u64 = 0;
+            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+            let cr3 = cr3 & 0x000F_FFFF_FFFF_F000;
+            let pml4 = cr3 as *mut u64;
+            let e0 = pml4.read_volatile();
+            if e0 & 1 != 0 {
+                let pdpt = (e0 & 0x000F_FFFF_FFFF_F000) as *mut u64;
+                let e1 = pdpt.read_volatile();
+                if e1 & 1 != 0 && e1 & 0x80 == 0 {
+                    pml4.write_volatile(e0 | 0x04);
+                    pdpt.write_volatile(e1 | 0x04);
+                    let pd = (e1 & 0x000F_FFFF_FFFF_F000) as *mut u64;
+                    let pde = pd.add(1).read_volatile(); // PD[1]: 0x200000-0x400000
+                    if pde & 1 != 0 {
+                        pd.add(1).write_volatile(pde | 0x04);
+                    }
+                    core::arch::asm!(
+                        "mov {t}, cr3",
+                        "mov cr3, {t}",
+                        t = out(reg) _,
+                        options(nostack)
+                    );
+                }
+            }
+        }
         loaded_check()
     }
 }
@@ -1165,5 +1232,102 @@ unsafe fn loaded_check() -> bool {
             && SIDT_OUT[0] == idesc[0]
             && SIDT_OUT[1] == idesc[1]
             && SIDT_OUT[2..10] == idesc[2..10]
+    }
+}
+
+// ---------- 17c: вход в ядро со СВОИМ выровненным стеком ----------
+
+/// stage2 передаёт управление на СВОЁМ стеке (0x8ffxx) с
+/// невыровненным RSP: Rust-код предполагает ABI-выравнивание
+/// (RSP ≡ 0 mod 16 в точках movaps на rsp) - первый же movaps
+/// (kputdec/Box-копия) ловил #GP(0). asm_start - настоящий entry
+/// (header в main.rs): переключает на свой стек 32 КиБ и вызывает
+/// _start; enter_user затем сохранит KRN_RSP уже на новом стеке.
+#[repr(C, align(16))]
+struct KernelStack([u8; 32768]);
+#[no_mangle]
+static mut KSTACK: KernelStack = KernelStack([0; 32768]);
+
+core::arch::global_asm! {
+    ".section .text",
+    ".globl asm_start",
+    "asm_start:",
+    "lea rsp, [rip+KSTACK+32768]", // верх, выравнивание 16
+    "mov word ptr [0xB8000], 0x0F41", // 17c-диагностика: "A" = asm_start жив
+    "xor ebp, ebp",
+    "call _start",                 // не возвращает (-> !)
+    "1: cli",
+    "hlt",
+    "jmp 1b",
+}
+
+extern "C" {
+    /// Настоящий entry ядра (asm выше), ставится в header в main.rs.
+    pub fn asm_start() -> !;
+}
+
+
+// ---------- 17c: mem-интринсики для линкера ----------
+// Кастомный таргет без libc: memcpy/memmove/memset/memcmp некому
+// дать. Реализация volatile-циклами - иначе LLVM снизит тело
+// обратно в вызов memcpy и получится бесконечная рекурсия.
+
+#[no_mangle]
+pub extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    unsafe {
+        let mut i = 0usize;
+        while i < n {
+            core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+            i += 1;
+        }
+        dst
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    unsafe {
+        let mut i = 0usize;
+        if (dst as usize) < (src as usize) || (dst as usize) >= (src as usize + n) {
+            while i < n {
+                core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+                i += 1;
+            }
+        } else {
+            i = n;
+            while i > 0 {
+                i -= 1;
+                core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+            }
+        }
+        dst
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    unsafe {
+        let mut i = 0usize;
+        while i < n {
+            core::ptr::write_volatile(dst.add(i), c as u8);
+            i += 1;
+        }
+        dst
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    unsafe {
+        let mut i = 0usize;
+        while i < n {
+            let x = core::ptr::read_volatile(a.add(i));
+            let y = core::ptr::read_volatile(b.add(i));
+            if x != y {
+                return x as i32 - y as i32;
+            }
+            i += 1;
+        }
+        0
     }
 }

@@ -255,6 +255,97 @@ pub fn utf8_to_cp866(src: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
+// ---------- ввод (17b): CP866 -> UTF-8 ----------
+
+/// Байт CP866 -> Unicode (обратна uni_to_cp866). None - не мапится
+/// (псевдографика 0xB0..0xDF и прочие служебные).
+pub fn cp866_to_uni(b: u8) -> Option<u16> {
+    match b {
+        0xF0 => Some(0x0401),                            // Ё
+        0xF1 => Some(0x0451),                            // ё
+        0x80..=0x9F => Some(0x0410 + (b - 0x80) as u16), // А..Я
+        0xA0..=0xAF => Some(0x0430 + (b - 0xA0) as u16), // а..п
+        0xE0..=0xEF => Some(0x0440 + (b - 0xE0) as u16), // р..я
+        _ => None,
+    }
+}
+
+/// CP866 -> UTF-8 (имя, набранное на клавиатуре: декодер 16c отдаёт
+/// байты CP866, таблица ОФС хранит имена в UTF-8 - нужен обратный
+/// проход к utf8_to_cp866). ASCII - как есть; unmapped - '?'.
+/// Возвращает длину результата (записывает <= out.len() байт).
+pub fn cp866_to_utf8(src: &[u8], out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    for &b in src {
+        let cp = if b < 0x80 {
+            b as u16
+        } else {
+            match cp866_to_uni(b) {
+                Some(cp) => cp,
+                None => b'?' as u16,
+            }
+        };
+        if cp < 0x80 {
+            if n < out.len() {
+                out[n] = cp as u8;
+            }
+            n += 1;
+        } else {
+            // кириллица U+0410..U+0451 - 2 байта UTF-8
+            if n + 1 < out.len() {
+                out[n] = 0xC0 | (cp >> 6) as u8;
+                out[n + 1] = 0x80 | (cp & 0x3F) as u8;
+            }
+            n += 2;
+        }
+    }
+    n
+}
+
+// ---------- разбор команд оболочки (17b, тестируется на host'е) ----------
+
+/// Строка -> (команда, аргумент): команда до пробела, аргумент -
+/// остаток (пробелы по краям пропущены). Пустая строка -> ("", "").
+pub fn split_cmd(line: &[u8]) -> (&[u8], &[u8]) {
+    let mut i = 0;
+    while i < line.len() && line[i] == b' ' {
+        i += 1;
+    }
+    let line = &line[i..];
+    // хвостовые пробелы строки срезать: иначе аргумент несёт их
+    // в ofs_find и файл "x" не находится по имени "x  "
+    let mut end = line.len();
+    while end > 0 && line[end - 1] == b' ' {
+        end -= 1;
+    }
+    let line = &line[..end];
+    let mut j = 0;
+    while j < line.len() && line[j] != b' ' {
+        j += 1;
+    }
+    let cmd = &line[..j];
+    let mut k = j;
+    while k < line.len() && line[k] == b' ' {
+        k += 1;
+    }
+    (cmd, &line[k..])
+}
+
+/// Аргумент (CP866 с клавиатуры) -> имя ОФС (UTF-8) в куче. None -
+/// пустое или слишком длинное: таблица хранит до 47 байт UTF-8
+/// (48-й байт слота - всегда 0, имя без NUL в 48 не найдётся).
+pub fn arg_to_name(arg: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    if arg.is_empty() {
+        return None;
+    }
+    let mut u = [0u8; 96];
+    let n = cp866_to_utf8(arg, &mut u);
+    if n == 0 || n > 47 {
+        return None;
+    }
+    Some(u[..n].to_vec())
+}
+
 // ---------- запись (16d) ----------
 
 static mut STAGE: [u16; 256] = [0; 256]; // сектор-буфер под запись

@@ -14,6 +14,12 @@
 #
 # Messages are pure ASCII on purpose (Windows console codepages).
 # Keep buildHDD_rust.bat in the SAME folder as this file.
+#
+# 17b.1: step [5/6] now assembles ring3.bin into fsroot\ before
+# mkofs (from ring3.asm next to this script / mkofs.py / bootloader
+# root). The 17a/17b boot tests (16b t2, 17a t2) go RED without
+# ring3.bin, and a cleaned fsroot used to lose it silently - the
+# build now either refreshes it or dies with a clear message.
 # ============================================================
 import os, re, shutil, struct, subprocess, sys
 
@@ -220,6 +226,31 @@ print("  stage1 -> sector 0, stage2 -> sectors 1-15, kernel -> LBA 16")
 
 # --- [5/6] OFS + verify
 print("[5/6] Writing OFS filesystem and verifying...")
+
+# 17b.1: ring3.bin must be in fsroot - the 17a/17b boot tests
+# (16b t2 "6 fajlov", 17a t2 "zapusk ring3.bin") go RED without it,
+# and a cleaned/recreated fsroot loses it silently. Assemble it
+# here, every build, so a stale fsroot can never ship a broken
+# image again (17b incident: 5 fajlov, ring3=0, blocks 14-15 free).
+ring3_src = None
+for d in (SCRIPT_DIR, mroot, bootroot, os.path.dirname(bootroot)):
+    p = os.path.join(d, "boot\\ring3.asm")
+    if os.path.exists(p):
+        ring3_src = p
+        break
+if ring3_src is None:
+    up = walk_up(SCRIPT_DIR, ["ring3.asm"])
+    if up:
+        ring3_src = os.path.join(up, "ring3.asm")
+if ring3_src is None:
+    die("ring3.asm not found (looked next to makehdd.py, next to "
+        "mkofs.py, in the bootloader folder and above). Stages 17a/"
+        "17b need it: nasm -f bin ring3.asm -o fsroot\\ring3.bin")
+run([NASM, "-f", "bin", ring3_src,
+     "-o", os.path.join(fsroot, "ring3.bin")],
+    cwd=os.path.dirname(ring3_src), label="ring3.asm")
+print("  ring3.bin -> fsroot (from " + ring3_src + ")")
+
 run([sys.executable, mkofs, IMG, fsroot, "--demo"], label="mkofs")
 data = open(IMG, "rb").read(16 * 512 + 16)
 sig = struct.unpack_from("<H", data, 510)[0]

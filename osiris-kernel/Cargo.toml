@@ -9,6 +9,7 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+opt-level = "z"
 
 [dependencies]
 spin = '0.9'
