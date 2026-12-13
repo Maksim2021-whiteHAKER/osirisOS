@@ -1,6 +1,7 @@
 // ============================================================
 // ofs.rs - парсер ОФС (Осирис Файловая Система) поверх ata.rs,
-// этап 16b. Формат - точная копия mkofs.py:
+// этапы 16b (чтение) + 16d (сохранение/удаление). Формат - точная
+// копия mkofs.py:
 //
 //   суперблок LBA 256 (1 сектор). ВАЖНО: mkofs упаковывает
 //   struct '<' БЕЗ выравнивания, поля на байтовых смещениях:
@@ -12,22 +13,18 @@
 //   таблица LBA 265..280 (16 секторов): 128 записей по 64 байта:
 //     имя 48s (UTF-8, до 47 байт + \0), размер u32,
 //     стартовый блок u32, флаги u8 (1 = файл), 7x паддинг
-//   данные LBA 281..: файлы лежат ПОДРЯД, без цепочек;
+//   данные LBA 281..: файлы лежат ПОДРЯД (без цепочек!),
 //     блок N файла = LBA данных + N
 //
-// Буферы статические (~13 КБ .bss): парсер не зависит от кучи.
-// Доступ к диску - через crate::ata (в host-тесте - фейковый
-// контроллер с настоящим образом от mkofs.py).
-//
-// Запись (16d): ofs_save_file() - создать/вырастить/ужать/переехать,
-// ofs_delete(); данные пишутся по секторам (хвост последнего - нули),
-// таблица и битовая карта перезаписываются на диск ЦЕЛИКОМ, суперблок
-// не трогается (все его поля при записи не меняются). ofs_find() -
-// поиск записи по имени (UTF-8). Журнала в ОФС нет: отказ посреди
-// save может оставить диск несогласованным - фиксировано комментарием.
+// 17c-восстановление: модуль собран из 16b-базы + контрактов 16c/16d
+// (вызовы в main.rs/user.rs и тесты tests_16d: save растёт блоками
+// подряд, хвост сектора пишется нулями, delete возвращает диск к
+// исходному). Буферы статические (~13 КБ .bss): парсер не зависит
+// от кучи. Доступ к диску - через crate::ata.
 // ============================================================
 
 use crate::ata;
+use alloc::vec::Vec;
 
 // --- раскладка ОФС (фиксирована mkofs.py) ---
 
@@ -186,6 +183,61 @@ pub fn bitmap_used() -> u32 {
     }
 }
 
+/// Первый свободный блок данных (бит карты 0); None = диск полон.
+pub fn bitmap_first_free() -> Option<u32> {
+    let total = super_total_blocks();
+    for b in 0..total {
+        if bitmap_bit(b) == 0 {
+            return Some(b);
+        }
+    }
+    None
+}
+
+unsafe fn bitmap_set_bit(block: u32) {
+    unsafe {
+        let b = block as usize;
+        let w = b >> 4;
+        let mask = 0x80u16 >> ((b & 7) as u16);
+        if (b >> 3) & 1 == 0 {
+            BITMAP_BUF[w] |= mask;
+        } else {
+            BITMAP_BUF[w] |= mask << 8;
+        }
+    }
+}
+
+unsafe fn bitmap_clear_bit(block: u32) {
+    unsafe {
+        let b = block as usize;
+        let w = b >> 4;
+        let mask = 0x80u16 >> ((b & 7) as u16);
+        if (b >> 3) & 1 == 0 {
+            BITMAP_BUF[w] &= !mask;
+        } else {
+            BITMAP_BUF[w] &= !(mask << 8);
+        }
+    }
+}
+
+/// Записывает карту и таблицу обратно на диск (после save/delete).
+unsafe fn meta_writeback() -> bool {
+    unsafe {
+        if !ata::ata_write_sectors(
+            BITMAP_LBA,
+            BITMAP_SECT as u8,
+            core::ptr::addr_of!(BITMAP_BUF) as *const u8,
+        ) {
+            return false;
+        }
+        ata::ata_write_sectors(
+            TABLE_LBA,
+            TABLE_SECT as u8,
+            core::ptr::addr_of!(TABLE_BUF) as *const u8,
+        )
+    }
+}
+
 // --- чтение файла ---
 
 /// Читает файл (стартовый блок, размер) в buf. buf_len должен
@@ -205,7 +257,250 @@ pub unsafe fn ofs_read_file(start_block: u32, size: u32, buf: *mut u8, buf_len: 
     }
 }
 
-// ---------- показ: UTF-8 -> CP866 ----------
+// --- поиск и модификация (16c/16d) ---
+
+/// Находит файл по имени (UTF-8, точное сравнение) -> индекс записи.
+pub fn ofs_find(name: &[u8]) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    for i in 0..TABLE_ENTRIES {
+        if entry_flags(i) != FLAG_FILE {
+            continue;
+        }
+        let mut nm = [0u8; 48];
+        let len = entry_name(i, &mut nm);
+        if len == name.len() && &nm[..len] == name {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Запись i в буфере таблицы: имя (UTF-8+\0), размер, старт, флаг 1.
+unsafe fn table_set_entry(i: usize, name: &[u8], size: u32, start: u32) {
+    unsafe {
+        for w in 0..32usize {
+            TABLE_BUF[i * 32 + w] = 0;
+        }
+        for (w, pair) in name.chunks(2).enumerate() {
+            let lo = pair[0] as u16;
+            let hi = if pair.len() > 1 { (pair[1] as u16) << 8 } else { 0 };
+            TABLE_BUF[i * 32 + w] = lo | hi;
+        }
+        // \0 за именем: если длина нечётная, терминатор встаёт в
+        // старший байт последнего слова имени - он уже ноль.
+        TABLE_BUF[i * 32 + 24] = (size & 0xFFFF) as u16;
+        TABLE_BUF[i * 32 + 25] = (size >> 16) as u16;
+        TABLE_BUF[i * 32 + 26] = (start & 0xFFFF) as u16;
+        TABLE_BUF[i * 32 + 27] = (start >> 16) as u16;
+        TABLE_BUF[i * 32 + 28] = FLAG_FILE as u16;
+    }
+}
+
+/// Запись i очищается (слот свободен).
+unsafe fn table_clear_entry(i: usize) {
+    unsafe {
+        for w in 0..32usize {
+            TABLE_BUF[i * 32 + w] = 0;
+        }
+    }
+}
+
+/// Первый свободный слот таблицы (flags == 0).
+fn table_first_free() -> Option<usize> {
+    for i in 0..TABLE_ENTRIES {
+        if entry_flags(i) == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Блоки [start, start+need) свободны, кроме уже принадлежащих
+/// файлу from (свои биты при росте чужими не считаются).
+fn run_free(start: u32, need: u32, from_start: u32, from_need: u32) -> bool {
+    let total = super_total_blocks();
+    if (start + need) > total {
+        return false;
+    }
+    for b in 0..need {
+        let blk = start + b;
+        let in_file = blk >= from_start && blk < from_start + from_need;
+        if !in_file && bitmap_bit(blk) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Занять биты [start, start+need), кроме уже принадлежащих файлу.
+unsafe fn run_allocate(start: u32, need: u32, from_start: u32, from_need: u32) {
+    unsafe {
+        for b in 0..need {
+            let blk = start + b;
+            let in_file = blk >= from_start && blk < from_start + from_need;
+            if !in_file {
+                bitmap_set_bit(blk);
+            }
+        }
+    }
+}
+
+/// Освободить биты [start, start+need).
+unsafe fn run_release(start: u32, need: u32) {
+    unsafe {
+        for b in 0..need {
+            bitmap_clear_bit(start + b);
+        }
+    }
+}
+
+/// Пишет len байт в блоки [start, start+need): по секторам из
+/// обнуляемого буфера - хвост сектора всегда НУЛИ (контракт 16d:
+/// ужатый файл читается сырым сектором как "данные + нули").
+unsafe fn data_write(start: u32, need: u32, data: *const u8, len: usize) -> bool {
+    unsafe {
+        static mut SEC: [u16; 256] = [0; 256];
+        let sec = core::ptr::addr_of_mut!(SEC) as *mut u8;
+        for s in 0..need as usize {
+            core::ptr::write_bytes(sec, 0, 512);
+            let off = s * 512;
+            let chunk = if off < len { len - off } else { 0 };
+            let n = if chunk > 512 { 512 } else { chunk };
+            if n > 0 {
+                core::ptr::copy_nonoverlapping(data.add(off), sec, n);
+            }
+            if !ata::ata_write_sectors(DATA_START + start + s as u32, 1, sec as *const u8) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Создаёт/перезаписывает файл name данными data[..len], возвращает
+/// стартовый блок. Файлы ОФС - ПОДРЯД идущие блоки, поэтому рост
+/// при занятом месте за файлом переезжает целиком в новый подряд
+/// (старые биты освобождаются). Хвост сектора - нули; карта и
+/// таблица после изменения сбрасываются на диск.
+pub unsafe fn ofs_save_file(name: &[u8], data: *const u8, len: usize) -> Option<u32> {
+    unsafe {
+        if name.is_empty() || name.len() > 47 || len > 0x7FFF_FFFF {
+            return None;
+        }
+        let size = len as u32;
+        let need = if size == 0 { 0 } else { (size + 511) / 512 };
+
+        let slot = match ofs_find(name) {
+            Some(i) => i,
+            None => match table_first_free() {
+                Some(i) => i,
+                None => return None, // таблица полна
+            },
+        };
+
+        let exists = entry_flags(slot) == FLAG_FILE;
+        let old_start = if exists { entry_start(slot) } else { 0 };
+        let old_size = if exists { entry_size(slot) } else { 0 };
+        let old_need = if old_size == 0 { 0 } else { (old_size + 511) / 512 };
+
+        let start;
+        if need == 0 {
+            // пустой файл: блоки не нужны (старые освобождаются)
+            if old_need > 0 {
+                run_release(old_start, old_need);
+            }
+            start = 0;
+        } else if old_need == 0 {
+            // новый файл (или был пуст): первый подряд из need блоков
+            let total = super_total_blocks();
+            let mut found = None;
+            let mut b = 0u32;
+            while b + need <= total {
+                if run_free(b, need, 0, 0) {
+                    found = Some(b);
+                    break;
+                }
+                b += 1;
+            }
+            match found {
+                Some(s) => {
+                    run_allocate(s, need, 0, 0);
+                    start = s;
+                }
+                None => return None, // диск полон
+            }
+        } else if run_free(old_start, need, old_start, old_need) {
+            // растёт на месте (или ужинается): лишний хвост - наружу
+            if need > old_need {
+                run_allocate(old_start, need, old_start, old_need);
+            } else if need < old_need {
+                run_release(old_start + need, old_need - need);
+            }
+            start = old_start;
+        } else {
+            // на месте не помещается - переезд в новый подряд
+            let total = super_total_blocks();
+            let mut found = None;
+            let mut b = 0u32;
+            while b + need <= total {
+                if run_free(b, need, old_start, old_need) {
+                    found = Some(b);
+                    break;
+                }
+                b += 1;
+            }
+            match found {
+                Some(s) => {
+                    // данные в новый подряд, потом перераспределение битов
+                    if !data_write(s, need, data, len) {
+                        return None;
+                    }
+                    run_allocate(s, need, 0, 0);
+                    run_release(old_start, old_need);
+                    table_set_entry(slot, name, size, s);
+                    if !meta_writeback() {
+                        return None;
+                    }
+                    return Some(s);
+                }
+                None => return None, // диск полон
+            }
+        }
+
+        // общий путь: данные на месте (новый/рост/сжатие)
+        if need > 0 && !data_write(start, need, data, len) {
+            return None;
+        }
+        table_set_entry(slot, name, size, start);
+        if !meta_writeback() {
+            return None;
+        }
+        Some(start)
+    }
+}
+
+/// Удаляет файл name: биты блоков сбрасываются, запись таблицы
+/// очищается, карта и таблица пишутся обратно. true = удалён.
+pub unsafe fn ofs_delete(name: &[u8]) -> bool {
+    unsafe {
+        let i = match ofs_find(name) {
+            Some(i) => i,
+            None => return false,
+        };
+        let size = entry_size(i);
+        let start = entry_start(i);
+        if size > 0 {
+            let need = (size + 511) / 512;
+            run_release(start, need);
+        }
+        table_clear_entry(i);
+        meta_writeback()
+    }
+}
+
+// ---------- CP866 <-> UTF-8 ----------
 
 /// Символ Unicode -> байт CP866 (шрифт VGA). '?' если не мапится.
 /// Кириллица: U+0410..U+044F -> 0x80..0xAF (А..п), 0xE0..0xEF (р..я),
@@ -219,6 +514,36 @@ pub fn uni_to_cp866(cp: u16) -> u8 {
         0x0430..=0x043F => (0xA0 + (cp - 0x0430)) as u8, // а..п
         0x0440..=0x044F => (0xE0 + (cp - 0x0440)) as u8, // р..я
         _ => b'?',
+    }
+}
+
+/// Обратное: байт CP866 -> Unicode. None = нет обратного мапа
+/// (псевдографика и прочее в имена ОФС не попадает).
+pub fn cp866_to_uni(b: u8) -> Option<u16> {
+    match b {
+        0x80..=0xAF => Some(0x0410 + (b as u16 - 0x80)), // А..п
+        0xE0..=0xEF => Some(0x0440 + (b as u16 - 0xE0)), // р..я
+        0xF0 => Some(0x0401),                            // Ё
+        0xF1 => Some(0x0451),                            // ё
+        0x00..=0x7F => Some(b as u16),                   // ASCII как есть
+        _ => None,
+    }
+}
+
+/// Байт CP866 -> символы UTF-8 (1-2 байта) в out; возвращает число
+/// записанных байтов (0 = нет обратного мапа).
+pub fn cp866_to_utf8_byte(b: u8, out: &mut [u8; 2]) -> usize {
+    match cp866_to_uni(b) {
+        Some(cp) if cp < 0x80 => {
+            out[0] = cp as u8;
+            1
+        }
+        Some(cp) => {
+            out[0] = 0xC0 | (cp >> 6) as u8;
+            out[1] = 0x80 | (cp & 0x3F) as u8;
+            2
+        }
+        None => 0,
     }
 }
 
@@ -255,328 +580,168 @@ pub fn utf8_to_cp866(src: &[u8], out: &mut [u8]) -> usize {
     n
 }
 
-// ---------- ввод (17b): CP866 -> UTF-8 ----------
+/// Валиден ли UTF-8 (RFC 3629: длины 1-4, overlong и суррогаты -
+/// невалидны). 17d.2, для type: валидный UTF-8 перекодируется на
+/// экран, иначе файл - CP866/CP1251 и решает их распознаватель.
+pub fn utf8_check(src: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < src.len() {
+        let b = src[i];
+        let n = if b < 0x80 {
+            1
+        } else if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            return false; // 0xF8+ и байты-продолжения без начала
+        };
+        if i + n > src.len() {
+            return false;
+        }
+        for k in 1..n {
+            if src[i + k] & 0xC0 != 0x80 {
+                return false;
+            }
+        }
+        let cp = match n {
+            1 => b as u32,
+            2 => (((b & 0x1F) as u32) << 6) | ((src[i + 1] & 0x3F) as u32),
+            3 => {
+                (((b & 0x0F) as u32) << 12)
+                    | (((src[i + 1] & 0x3F) as u32) << 6)
+                    | ((src[i + 2] & 0x3F) as u32)
+            }
+            _ => {
+                (((b & 0x07) as u32) << 18)
+                    | (((src[i + 1] & 0x3F) as u32) << 12)
+                    | (((src[i + 2] & 0x3F) as u32) << 6)
+                    | ((src[i + 3] & 0x3F) as u32)
+            }
+        };
+        if (n == 2 && cp < 0x80)
+            || (n == 3 && cp < 0x800)
+            || (n == 4 && cp < 0x10000)
+            || cp > 0x10FFFF
+            || (0xD800..=0xDFFF).contains(&cp)
+        {
+            return false;
+        }
+        i += n;
+    }
+    true
+}
 
-/// Байт CP866 -> Unicode (обратна uni_to_cp866). None - не мапится
-/// (псевдографика 0xB0..0xDF и прочие служебные).
-pub fn cp866_to_uni(b: u8) -> Option<u16> {
+/// Байт CP1251 -> CP866 (17d.2, для type). Формула вместо таблицы:
+/// А..П (C0-CF) -> 80-8F, Р..Я (D0-DF) -> 90-9F, а..п (E0-EF) ->
+/// A0-AF - все три сдвигом -0x40; р..я (F0-FF) -> E0-EF сдвигом
+/// -0x10; Ё (A8) -> F0, ё (B8) -> F1. Остальное (ASCII, знаки) -
+/// как есть. Проверено roundtrip'ом в host-тесте 17d.2.
+pub fn cp1251_to_cp866_byte(b: u8) -> u8 {
     match b {
-        0xF0 => Some(0x0401),                            // Ё
-        0xF1 => Some(0x0451),                            // ё
-        0x80..=0x9F => Some(0x0410 + (b - 0x80) as u16), // А..Я
-        0xA0..=0xAF => Some(0x0430 + (b - 0xA0) as u16), // а..п
-        0xE0..=0xEF => Some(0x0440 + (b - 0xE0) as u16), // р..я
-        _ => None,
+        0xC0..=0xEF => b - 0x40,
+        0xF0..=0xFF => b - 0x10,
+        0xA8 => 0xF0, // Ё
+        0xB8 => 0xF1, // ё
+        _ => b,
     }
 }
 
-/// CP866 -> UTF-8 (имя, набранное на клавиатуре: декодер 16c отдаёт
-/// байты CP866, таблица ОФС хранит имена в UTF-8 - нужен обратный
-/// проход к utf8_to_cp866). ASCII - как есть; unmapped - '?'.
-/// Возвращает длину результата (записывает <= out.len() байт).
-pub fn cp866_to_utf8(src: &[u8], out: &mut [u8]) -> usize {
-    let mut n = 0usize;
-    for &b in src {
-        let cp = if b < 0x80 {
-            b as u16
+/// Похоже ли содержимое на CP1251 (17d.2, эвристика для type):
+/// кириллица CP1251 живёт в 0xC0-0xFF, а у CP866-кириллицы эти
+/// диапазоны заняты только рамками псевдографики (в тексте их нет).
+/// Двусмысленность остаётся для CP1251-текста целиком из а..п
+/// (E0-EF совпадает с CP866 р..я) - такие файлы лучше сразу
+/// хранить в CP866.
+pub fn looks_cp1251(src: &[u8]) -> bool {
+    src.iter()
+        .any(|&b| (0xC0..=0xDF).contains(&b) || (0xF0..=0xFF).contains(&b))
+}
+
+// ---------- оболочка: аргументы команд (17b) ----------
+
+/// Байты CP866 -> UTF-8 имя файла ОФС (таблица хранит UTF-8).
+/// None: пустое имя или длиннее 47 байт (предел mkofs).
+pub fn arg_to_name(arg: &[u8]) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    for &b in arg {
+        let mut out = [0u8; 2];
+        let n = cp866_to_utf8_byte(b, &mut out);
+        if n == 0 {
+            v.push(b'?'); // нет мапа - видимый заменитель
         } else {
-            match cp866_to_uni(b) {
-                Some(cp) => cp,
-                None => b'?' as u16,
-            }
-        };
-        if cp < 0x80 {
-            if n < out.len() {
-                out[n] = cp as u8;
-            }
-            n += 1;
-        } else {
-            // кириллица U+0410..U+0451 - 2 байта UTF-8
-            if n + 1 < out.len() {
-                out[n] = 0xC0 | (cp >> 6) as u8;
-                out[n + 1] = 0x80 | (cp & 0x3F) as u8;
-            }
-            n += 2;
+            v.extend_from_slice(&out[..n]);
+        }
+        if v.len() > 47 {
+            return None;
         }
     }
-    n
+    if v.is_empty() {
+        return None;
+    }
+    Some(v)
 }
 
-// ---------- разбор команд оболочки (17b, тестируется на host'е) ----------
-
-/// Строка -> (команда, аргумент): команда до пробела, аргумент -
-/// остаток (пробелы по краям пропущены). Пустая строка -> ("", "").
+/// Разбор строки команды: до первого пробела - команда, дальше -
+/// аргумент (ведущие пробелы аргумента пропускаются).
 pub fn split_cmd(line: &[u8]) -> (&[u8], &[u8]) {
-    let mut i = 0;
-    while i < line.len() && line[i] == b' ' {
-        i += 1;
+    match line.iter().position(|&b| b == b' ') {
+        Some(pos) => {
+            let mut rest = &line[pos + 1..];
+            while let Some(&b' ') = rest.first() {
+                rest = &rest[1..];
+            }
+            (&line[..pos], rest)
+        }
+        None => (line, &[]),
     }
-    let line = &line[i..];
-    // хвостовые пробелы строки срезать: иначе аргумент несёт их
-    // в ofs_find и файл "x" не находится по имени "x  "
-    let mut end = line.len();
-    while end > 0 && line[end - 1] == b' ' {
-        end -= 1;
-    }
-    let line = &line[..end];
-    let mut j = 0;
-    while j < line.len() && line[j] != b' ' {
-        j += 1;
-    }
-    let cmd = &line[..j];
-    let mut k = j;
-    while k < line.len() && line[k] == b' ' {
-        k += 1;
-    }
-    (cmd, &line[k..])
 }
 
-/// Аргумент (CP866 с клавиатуры) -> имя ОФС (UTF-8) в куче. None -
-/// пустое или слишком длинное: таблица хранит до 47 байт UTF-8
-/// (48-й байт слота - всегда 0, имя без NUL в 48 не найдётся).
-pub fn arg_to_name(arg: &[u8]) -> Option<alloc::vec::Vec<u8>> {
-    if arg.is_empty() {
-        return None;
-    }
-    let mut u = [0u8; 96];
-    let n = cp866_to_utf8(arg, &mut u);
-    if n == 0 || n > 47 {
-        return None;
-    }
-    Some(u[..n].to_vec())
-}
-
-// ---------- запись (16d) ----------
-
-static mut STAGE: [u16; 256] = [0; 256]; // сектор-буфер под запись
-
-/// Установка/сброс бита блока в битовой карте (в памяти; на диск
-/// пишут ofs_save_file/ofs_delete). Обратна bitmap_bit: тот же
-/// порядок бит - от старшего бита байта.
-fn bitmap_set_bit(block: u32, on: bool) {
-    unsafe {
-        let b = block as usize;
-        let wi = b >> 4;
-        let shift: u16 = if (b >> 3) & 1 == 1 { 8 } else { 0 };
-        let mask: u16 = (0x80u16 >> ((b & 7) as u16)) << shift;
-        BITMAP_BUF[wi] = if on {
-            BITMAP_BUF[wi] | mask
-        } else {
-            BITMAP_BUF[wi] & !mask
+/// Разбор АРГУМЕНТА команды с кавычками (17d) - то, что после имени
+/// команды (split_cmd). Возвращает (имя_арг, остаток) или Err с
+/// понятным текстом ошибки.
+///   `"имя с пробелом" хвост` -> ("имя с пробелом", "хвост")
+///   `имя хвост`              -> ("имя", "хвост")
+/// Хвост: за закрывающей кавычкой снимается ОДИН пробел-разделитель,
+/// без кавычек имя кончается на первом пробеле (лишние пробелы
+/// снимаются). Хвостовые пробелы имени тоже снимаются - раньше
+/// `type файл.txt ` (с невидимым хвостом) ломало поиск файла.
+pub fn split_arg(rest: &[u8]) -> Result<(&[u8], &[u8]), &'static str> {
+    if rest.first() == Some(&b'"') {
+        let body = &rest[1..];
+        let end = match body.iter().position(|&b| b == b'"') {
+            Some(e) => e,
+            None => return Err("нет закрывающей кавычки"),
         };
+        let name = &body[..end];
+        if name.is_empty() {
+            return Err("имя в кавычках пустое");
+        }
+        let mut tail = &body[end + 1..];
+        while let Some(&b' ') = tail.first() {
+            tail = &tail[1..];
+        }
+        return Ok((name, tail));
     }
-}
-
-fn set_entry_size(i: usize, size: u32) {
-    unsafe {
-        TABLE_BUF[i * 32 + 24] = (size & 0xFFFF) as u16;
-        TABLE_BUF[i * 32 + 25] = (size >> 16) as u16;
+    let (name, tail) = match rest.iter().position(|&b| b == b' ') {
+        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+        None => (rest, &[][..]),
+    };
+    let name = {
+        let mut n = name;
+        while let Some(&b' ') = n.last() {
+            n = &n[..n.len() - 1];
+        }
+        n
+    };
+    let mut tail = tail;
+    while let Some(&b' ') = tail.first() {
+        tail = &tail[1..];
     }
-}
-
-fn set_entry_start(i: usize, start: u32) {
-    unsafe {
-        TABLE_BUF[i * 32 + 26] = (start & 0xFFFF) as u16;
-        TABLE_BUF[i * 32 + 27] = (start >> 16) as u16;
+    if name.is_empty() {
+        return Err("имя пустое");
     }
-}
-
-fn set_entry_flags(i: usize, f: u8) {
-    unsafe {
-        TABLE_BUF[i * 32 + 28] = f as u16;
-    }
-}
-
-/// Имя в слот (name <= 47 байт UTF-8) + нули до 48 байт.
-fn set_entry_name(i: usize, name: &[u8]) {
-    unsafe {
-        for w in 0..24usize {
-            TABLE_BUF[i * 32 + w] = 0;
-        }
-        for (k, &b) in name.iter().enumerate() {
-            if k >= 47 {
-                break;
-            }
-            let wi = i * 32 + (k >> 1);
-            if k & 1 == 0 {
-                TABLE_BUF[wi] |= b as u16;
-            } else {
-                TABLE_BUF[wi] |= (b as u16) << 8;
-            }
-        }
-    }
-}
-
-/// Индекс записи файла по имени (UTF-8, до 47 байт) или None.
-pub fn ofs_find(name: &[u8]) -> Option<usize> {
-    for i in 0..TABLE_ENTRIES {
-        if entry_flags(i) != FLAG_FILE {
-            continue;
-        }
-        let mut nm = [0u8; 48];
-        let len = entry_name(i, &mut nm);
-        if len == name.len() && &nm[..len] == name {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Первый подряд свободный отрезок из need блоков: Some(старт) или
-/// None (места нет). need == 0 -> Some(0) без просмотра карты.
-fn find_free_run(need: u32) -> Option<u32> {
-    if need == 0 {
-        return Some(0);
-    }
-    let total = super_total_blocks();
-    let mut run = 0u32;
-    let mut b = 0u32;
-    while b < total {
-        if bitmap_bit(b) == 0 {
-            run += 1;
-            if run == need {
-                return Some(b + 1 - need);
-            }
-        } else {
-            run = 0;
-        }
-        b += 1;
-    }
-    None
-}
-
-/// Сохраняет len байтов из data под именем name (UTF-8, до 47 байт).
-/// Возвращает стартовый блок файла или None (нет места/слота, ошибка
-/// записи). Логика распределения:
-///   - need = ceil(len/512); если файл рос - сначала пробуем
-///     ДОРАСТИТЬ НА МЕСТЕ (блоки прямо за файлом свободны), иначе
-///     ПЕРЕЕХАТЬ на первый свободный отрезок; старые блоки
-///     освобождаются только ПОСЛЕ успешного поиска нового отрезка;
-///   - данные пишутся по сектору, хвост последнего сектора - нули;
-///   - новое имя занимает первый свободный слот таблицы;
-///   - на диск перезаписываются таблица (16 секторов) и битовая
-///     карта (8); суперблок константный - не пишется.
-pub unsafe fn ofs_save_file(name: &[u8], data: *const u8, len: usize) -> Option<u32> {
-    unsafe {
-        if name.is_empty() || name.len() > 47 {
-            return None;
-        }
-        let need = ((len as u32) + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        let old = ofs_find(name).map(|i| (i, entry_start(i), entry_size(i)));
-        let (mut start, have) = match old {
-            Some((_, s, sz)) => (s, (sz + BLOCK_SIZE - 1) / BLOCK_SIZE),
-            None => (0, 0),
-        };
-
-        if need > have {
-            // вырастить: сначала на месте, иначе - переехать
-            let mut fits_here = true;
-            for b in have..need {
-                if bitmap_bit(start + b) != 0 {
-                    fits_here = false;
-                    break;
-                }
-            }
-            if fits_here {
-                for b in have..need {
-                    bitmap_set_bit(start + b, true);
-                }
-            } else {
-                let ns = find_free_run(need)?;
-                for b in 0..have {
-                    bitmap_set_bit(start + b, false);
-                }
-                for b in 0..need {
-                    bitmap_set_bit(ns + b, true);
-                }
-                start = ns;
-            }
-        } else if need < have {
-            // ужать: освободить хвостовые блоки
-            for b in need..have {
-                bitmap_set_bit(start + b, false);
-            }
-        }
-
-        // данные - по сектору, хвост нулями (len == 0: ничего не пишем)
-        let stage = core::ptr::addr_of_mut!(STAGE) as *mut u8;
-        for k in 0..need as usize {
-            core::ptr::write_bytes(stage, 0, 512);
-            let off = k * 512;
-            let chunk = if len - off < 512 { len - off } else { 512 };
-            if chunk > 0 {
-                core::ptr::copy_nonoverlapping(data.add(off), stage, chunk);
-            }
-            if !ata::ata_write_sectors(DATA_START + start + k as u32, 1, stage as *const u8) {
-                return None;
-            }
-        }
-
-        // таблица: обновить существующую запись или создать новую
-        let idx = match old {
-            Some((i, _, _)) => i,
-            None => match (0..TABLE_ENTRIES).find(|&i| entry_flags(i) == 0) {
-                Some(i) => {
-                    set_entry_name(i, name);
-                    set_entry_flags(i, FLAG_FILE);
-                    i
-                }
-                None => return None, // таблица полна (128 записей)
-            },
-        };
-        set_entry_size(idx, len as u32);
-        set_entry_start(idx, start);
-
-        // метаданные на диск: таблица, затем битовая карта
-        if !ata::ata_write_sectors(
-            TABLE_LBA,
-            TABLE_SECT as u8,
-            core::ptr::addr_of!(TABLE_BUF) as *const u8,
-        ) {
-            return None;
-        }
-        if !ata::ata_write_sectors(
-            BITMAP_LBA,
-            BITMAP_SECT as u8,
-            core::ptr::addr_of!(BITMAP_BUF) as *const u8,
-        ) {
-            return None;
-        }
-        Some(start)
-    }
-}
-
-/// Удаляет файл по имени: слот таблицы обнуляется, блоки
-/// освобождаются, таблица и битовая карта пишутся на диск.
-/// false = файла нет (или ошибка записи).
-pub unsafe fn ofs_delete(name: &[u8]) -> bool {
-    unsafe {
-        let i = match ofs_find(name) {
-            Some(i) => i,
-            None => return false,
-        };
-        let start = entry_start(i);
-        let have = (entry_size(i) + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        for b in 0..have {
-            bitmap_set_bit(start + b, false);
-        }
-        for w in 0..32usize {
-            TABLE_BUF[i * 32 + w] = 0;
-        }
-        if !ata::ata_write_sectors(
-            TABLE_LBA,
-            TABLE_SECT as u8,
-            core::ptr::addr_of!(TABLE_BUF) as *const u8,
-        ) {
-            return false;
-        }
-        if !ata::ata_write_sectors(
-            BITMAP_LBA,
-            BITMAP_SECT as u8,
-            core::ptr::addr_of!(BITMAP_BUF) as *const u8,
-        ) {
-            return false;
-        }
-        true
-    }
+    Ok((name, tail))
 }

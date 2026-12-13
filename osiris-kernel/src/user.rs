@@ -83,9 +83,9 @@ pub const IST1_TOP: u64 = 0x7_B000;
 /// кладёт в .bss ниже ядра, обязано кончиться до неё.
 pub const HEAP_ADDR: u64 = 0x5_0000;
 
-pub const ABI_VERSION: u64 = 3;
+pub const ABI_VERSION: u64 = 4;
 
-// ---------- слоты ABI v3 (osapi.h этапа 14 + 13) ----------
+// ---------- слоты ABI v4 (v3 + аргументы программы 17d) ----------
 
 pub const S_PRINT_STRING: u64 = 0; // (RBX=ptr CP866)
 pub const S_PRINT_UTF8: u64 = 1; // (RBX=ptr UTF-8)
@@ -101,6 +101,7 @@ pub const S_READ_KEY: u64 = 10; // () -> контракт kbd_read_key
 pub const S_SET_CURSOR: u64 = 11; // (RBX=pos 0..1999) - но не выше стартовой позиции программы
 pub const S_CLEAR: u64 = 12; // ()
 pub const S_EXIT: u64 = 13; // (RBX=код) - управление программе не вернётся
+pub const S_GET_ARGS: u64 = 14; // (RBX=buf, RCX=max) -> сколько байт скопировано / -1
 
 /// Вектор syscall-гейта.
 pub const VEC_SYSCALL: u64 = 0x30;
@@ -110,6 +111,7 @@ pub const CAP_PRINT: u64 = 256; // print_*: длиннее - обрезка
 pub const CAP_NAME: u64 = 48; // имя ОФС: нет \0 в 48 байтах -> файл не найдётся
 pub const CAP_TEXT: u64 = 4096; // ofs_write: длиннее - обрезка
 pub const CAP_OFS_BUF: u64 = 4096; // ofs_read: файл больше -> -3
+pub const CAP_ARGS: usize = 128; // строка аргументов программы (17d)
 
 // ---------- результат запуска программы ----------
 
@@ -425,6 +427,22 @@ pub fn set_launch_base(pos: usize) {
     }
 }
 
+/// Аргументы программы из командной строки оболочки (17d):
+/// `run prog.bin привет, мир` -> всё после имени файла. Ядро хранит
+/// строку у себя (CP866, до CAP_ARGS), программа читает её слотом
+/// S_GET_ARGS в свой буфер - как ofs_read, без новых страниц юзера.
+static mut ARGS: [u8; CAP_ARGS] = [0; CAP_ARGS];
+static mut ARGS_LEN: usize = 0;
+
+/// Задать аргументы следующего запуска (main.rs перед user::launch).
+pub fn set_launch_args(a: &[u8]) {
+    unsafe {
+        let n = a.len().min(CAP_ARGS);
+        ARGS[..n].copy_from_slice(&a[..n]);
+        ARGS_LEN = n;
+    }
+}
+
 static NO_SCR: ScreenApi = ScreenApi {
     out_cp866: |_| {},
     out_utf8: |_| {},
@@ -554,6 +572,25 @@ unsafe fn slot_ofs_delete(name_p: u64) -> i64 {
     }
 }
 
+/// Слот 14 (17d): скопировать строку аргументов программы в буфер
+/// пользователя. RBX=buf, RCX=max -> сколько байт скопировано;
+/// -1 = плохой буфер (вне памяти юзера) или max = 0. Аргументов нет -
+/// вернётся 0. Сама строка лежит в ЯДРЕ (ARGS), поэтому валидируется
+/// только буфер юзера - как в ofs_read. pub - host-тест 17d.
+/// Валидация ВЕСЬ диапазона buf..buf+max (не только первого байта):
+/// буфер у самой границы 0x3FFFFF не должен дать копирование за
+/// USER_HI в область ядра.
+pub unsafe fn slot_get_args(buf: u64, max: u64) -> i64 {
+    if max == 0 || !user_range_ok(buf, max) {
+        return -1;
+    }
+    let n = unsafe { ARGS_LEN };
+    let n = (n as u64).min(max) as usize;
+    let args = unsafe { core::ptr::addr_of!(ARGS).read() };
+    core::ptr::copy_nonoverlapping(args.as_ptr(), buf as *mut u8, n);
+    n as i64
+}
+
 // ---------- диспетчер слотов ----------
 
 /// Обработка INT 0x30. Пишет результат во fr.rax; слоты с выходом
@@ -593,6 +630,7 @@ unsafe fn slot_result(fr: &mut Frame) -> u64 {
             }
         }
         S_CLEAR => (scr().clear)(),
+        S_GET_ARGS => return slot_get_args(a, b) as u64,
         S_EXIT => {
             // выход: назад в ring 3 не возвращаемся
             R_EXITED = true;
@@ -694,6 +732,9 @@ pub unsafe fn launch(bytes: &[u8]) -> LaunchResult {
         R_RIP = 0;
         R_SLOT = 0;
         R_ADDR = 0;
+        // аргументы: без явного set_launch_args запуск БЕЗ аргументов -
+        // старая строка предыдущего run не должна дожить до нового
+        ARGS_LEN = 0;
         enter_user(PROG_ADDR, USER_STACK_TOP, ABI_VERSION);
         collect_result()
     }
@@ -883,11 +924,19 @@ isr_common:
     pop rbx
     pop rax
     add rsp, 16             // vector + errcode
+    // 17d.1: перезагрузка сегментов с ЗАЩИТОЙ RAX. Раньше mov ax, 0x1B
+    // стоял ПОСЛЕ pop rax и затирал РЕЗУЛЬТАТ syscall: по x86-64 запись
+    // в ax обнуляет старшие биты, RAX становился 0x1B = 27 - ВСЕ слоты
+    // отдавали программе 27 вместо значения (размер файла, свободные
+    // блоки, код клавиши, слот 14). До 17d никто в ring 3 не читал
+    // возврат, поэтому баг молчал с 17a.
+    push rax
     mov ax, 0x1B            // сегменты юзера (в LM атрибуты не проверяются)
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
+    pop rax
     iretq
 
 // --- запуск программы в ring 3 ---
@@ -1252,6 +1301,17 @@ core::arch::global_asm! {
     ".section .text",
     ".globl asm_start",
     "asm_start:",
+    // 17d.1: .bss НЕ входит в плоский образ (objcopy -O binary кладёт
+    // только секции с содержимым), а stage2 про него не знает - все
+    // "нулевые" статики стартуют с МУСОРА из RAM. У ring3 это дало
+    // ARGS_LEN=27: слот 14 копировал 27 байт мусора, exit 69 вместо
+    // 42. Обнуляем по границам из линкер-скрипта ДО любого Rust-кода.
+    "cld",
+    "xor eax, eax",
+    "lea rdi, [rip+__bss_start]",
+    "lea rcx, [rip+__bss_end]",
+    "sub rcx, rdi",
+    "rep stosb",
     "lea rsp, [rip+KSTACK+32768]", // верх, выравнивание 16
     "mov word ptr [0xB8000], 0x0F41", // 17c-диагностика: "A" = asm_start жив
     "xor ebp, ebp",

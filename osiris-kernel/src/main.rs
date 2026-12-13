@@ -503,8 +503,8 @@ fn tests_16b() -> bool {
         kputs_c("[16b] t1 super FAIL\n", ATTR_ERR);
     }
 
-    // t2: таблица СТРУКТУРНО: 6 файлов, имена валидны, размеры и
-    // блоки согласованы с битовой картой; обязательные - ring3.bin
+    // t2: таблица СТРУКТУРНО: имена валидны, размеры и блоки
+    // согласованы с битовой картой; обязательные - ring3.bin
     // (программа 17a) и привет.txt. ls на экран.
     let total = ofs::super_total_blocks();
     let mut count = 0usize;
@@ -543,7 +543,11 @@ fn tests_16b() -> bool {
     // на другие версии nasm)
     struct_ok = struct_ok && have_ring3 && ring3_size >= 2000 && ring3_size <= 4096;
     struct_ok = struct_ok && have_privet;
-    let good = struct_ok && count == 6;
+    // 17d: fsroot расширяемый - пользователь кладёт свои файлы
+    // (тестовый "my file.txt" для кавычек и т.п.), число файлов
+    // больше не константа; struct_ok уже требует ring3.bin и
+    // привет.txt. Прогон 17d с 7 файлами: count==6 был ложным FAIL.
+    let good = struct_ok && count >= 2;
     if good {
         ok += 1;
         kputs_c("[16b] t2 tablica OK: ", ATTR_OK);
@@ -1264,7 +1268,7 @@ fn redraw_line(start: usize, buf: &[u8], n: usize, cur: usize) {
 fn cmd_help() {
     kputs_utf8("команды:\n");
     kputs_utf8("  ls            список файлов ОФС\n");
-    kputs_utf8("  run <файл>    запустить программу в ring 3\n");
+    kputs_utf8("  run <файл> [аргументы]   программа в ring 3 (слот 14)\n");
     kputs_utf8("  edit <файл>   редактор (без имени - привет.txt)\n");
     kputs_utf8("  type <файл>   показать содержимое файла\n");
     kputs_utf8("  del <файл>    удалить файл\n");
@@ -1272,6 +1276,7 @@ fn cmd_help() {
     kputs_utf8("  cls           очистить экран\n");
     kputs_utf8("  ver           версия\n");
     kputs_utf8("  help          эта справка\n");
+    kputs_utf8("имя файла с пробелами - в кавычках: type \"мой файл.txt\"\n");
 }
 
 fn cmd_ls() {
@@ -1301,15 +1306,25 @@ fn cmd_ls() {
     kputs("\n");
 }
 
-/// run <файл>: ЛЮБОЙ файл ОФС в кольце 3. Возврат в промпт после
-/// выхода/падения - клавиатура переживает ring 3 (проверка на живой
-/// нитке: следующая команда набирается уже после запуска).
+/// run <файл> [аргументы]: ЛЮБОЙ файл ОФС в кольце 3. Имя файла может
+/// быть в кавычках (имена с пробелами), всё после имени передаётся
+/// программе через слот 14 (S_GET_ARGS). Возврат в промпт после
+/// выхода/падения - клавиатура переживает ring 3.
 fn cmd_run(arg: &[u8]) {
     if arg.is_empty() {
-        kputs_utf8("использование: run <файл> (ls - список)\n");
+        kputs_utf8("использование: run <файл> [аргументы] (ls - список)\n");
         return;
     }
-    let name = match ofs::arg_to_name(arg) {
+    // 17d: кавычки - имя с пробелами; хвост после имени - аргументы
+    let (narg, run_args) = match ofs::split_arg(arg) {
+        Ok(r) => r,
+        Err(e) => {
+            kputs_utf8(e);
+            kputs("\n");
+            return;
+        }
+    };
+    let name = match ofs::arg_to_name(narg) {
         Some(n) => n,
         None => {
             kputs_utf8("имя пустое или длиннее 47 байт\n");
@@ -1347,6 +1362,8 @@ fn cmd_run(arg: &[u8]) {
     kbd::set_rus(false);
     // 17c: граница слота set_cursor - стартовая позиция программы
     user::set_launch_base(unsafe { CUR });
+    // 17d: строка аргументов для слота 14 (пустая -> слот вернёт 0)
+    user::set_launch_args(run_args);
     let r = unsafe { user::launch(&bytes) };
     match r {
         user::LaunchResult::Exited(code) => {
@@ -1372,6 +1389,7 @@ fn cmd_run(arg: &[u8]) {
 
 /// edit <файл>: редактор на любом файле (без имени - привет.txt,
 /// как в 17a); файла нет - пустой документ, сохранение создаст запись.
+/// 17d: имя может быть в кавычках - имена с пробелами.
 fn cmd_edit(arg: &[u8]) {
     let (name, title_cp): (Vec<u8>, Vec<u8>) = if arg.is_empty() {
         (
@@ -1379,8 +1397,16 @@ fn cmd_edit(arg: &[u8]) {
             NAME_PRIVET.as_bytes().to_vec(),
         )
     } else {
-        match ofs::arg_to_name(arg) {
-            Some(n) => (n, arg.to_vec()),
+        let narg = match ofs::split_arg(arg) {
+            Ok((n, _)) => n,
+            Err(e) => {
+                kputs_utf8(e);
+                kputs("\n");
+                return;
+            }
+        };
+        match ofs::arg_to_name(narg) {
+            Some(n) => (n, narg.to_vec()),
             None => {
                 kputs_utf8("имя пустое или длиннее 47 байт\n");
                 return;
@@ -1409,13 +1435,21 @@ fn cmd_edit(arg: &[u8]) {
 }
 
 /// type <файл>: содержимое на экран (CP866 как есть, \r скрыт),
-/// большие файлы - первые 16384 байт.
+/// большие файлы - первые 16384 байт. 17d: кавычки для имён с пробелами.
 fn cmd_type(arg: &[u8]) {
     if arg.is_empty() {
         kputs_utf8("использование: type <файл> (ls - список)\n");
         return;
     }
-    let name = match ofs::arg_to_name(arg) {
+    let narg = match ofs::split_arg(arg) {
+        Ok((n, _)) => n,
+        Err(e) => {
+            kputs_utf8(e);
+            kputs("\n");
+            return;
+        }
+    };
+    let name = match ofs::arg_to_name(narg) {
         Some(n) => n,
         None => {
             kputs_utf8("имя пустое или длиннее 47 байт\n");
@@ -1439,7 +1473,27 @@ fn cmd_type(arg: &[u8]) {
         kputs_utf8("ошибка чтения с диска\n");
         return;
     }
-    for &b in &buf[..show] {
+    // 17d.2: экран - CP866, но файлы из Windows приходят в UTF-8
+    // (Notepad по умолчанию) или CP1251 (ANSI). Валидный UTF-8
+    // перекодируем utf8_to_cp866; CP1251 - по эвристике
+    // looks_cp1251 формулой cp1251_to_cp866_byte; настоящий CP866
+    // (привет.txt) печатаем байт в байт как раньше.
+    let raw = &buf[..show];
+    let mut disp: Vec<u8> = Vec::new();
+    disp.resize(raw.len(), 0);
+    let mut dlen = raw.len();
+    if ofs::utf8_check(raw) {
+        dlen = ofs::utf8_to_cp866(raw, &mut disp);
+    } else if ofs::looks_cp1251(raw) {
+        for k in 0..raw.len() {
+            disp[k] = ofs::cp1251_to_cp866_byte(raw[k]);
+        }
+    } else {
+        for k in 0..raw.len() {
+            disp[k] = raw[k];
+        }
+    }
+    for &b in &disp[..dlen] {
         match b {
             b'\r' => {}
             b => kputc(b, ATTR_DEF),
@@ -1457,12 +1511,21 @@ fn cmd_type(arg: &[u8]) {
 }
 
 /// del <файл>: удаление записи и освобождение блоков (16d).
+/// 17d: кавычки для имён с пробелами.
 fn cmd_del(arg: &[u8]) {
     if arg.is_empty() {
         kputs_utf8("использование: del <файл> (ls - список)\n");
         return;
     }
-    let name = match ofs::arg_to_name(arg) {
+    let narg = match ofs::split_arg(arg) {
+        Ok((n, _)) => n,
+        Err(e) => {
+            kputs_utf8(e);
+            kputs("\n");
+            return;
+        }
+    };
+    let name = match ofs::arg_to_name(narg) {
         Some(n) => n,
         None => {
             kputs_utf8("имя пустое или длиннее 47 байт\n");
@@ -1509,8 +1572,8 @@ fn cmd_kucha() {
 }
 
 fn cmd_ver() {
-    kputs_utf8("OSIRIS 64-bit, этап 17b: оболочка + запуск файлов ОФС в кольце 3\n");
-    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v3 17a\n");
+    kputs_utf8("OSIRIS 64-bit, этап 17d: аргументы и кавычки в оболочке\n");
+    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v4 17a/17d\n");
 }
 
 /// Исполнение одной команды (cmd в нижнем регистре, до 8 байт).
@@ -1539,7 +1602,7 @@ fn exec(line: &[u8]) {
 /// Оболочка вместо финального hlt: промпт возвращается после каждой
 /// команды - в том числе после запусков ring 3 и редактора.
 fn shell() -> ! {
-    kputs_c("17b: obolochka gotova (help - komandy)\n", ATTR_OK);
+    kputs_c("17d: obolochka gotova (help - komandy)\n", ATTR_OK);
     let mut line = [0u8; LINE_CAP];
     loop {
         clr_eol(); // 17c: промпт всегда на чистой строке экрана
@@ -1558,7 +1621,7 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 17b: obolochka + zapusk fajlov iz OFS (ring 3)\n");
+    kputs("OSIRIS 17d: argumenty programmy + kavychki v obolochke\n");
 
     // --- 17c-фикс: init_protection ДО set_screen_api! Stage2 входит с
     // CR4.OSFXSR=0, и ПЕРВАЯ SSE-инструкция (Box::new в set_screen_api
