@@ -47,6 +47,7 @@
 
 use crate::kbd;
 use crate::ofs;
+use crate::procs;
 use alloc::format;
 use alloc::vec::Vec;
 
@@ -83,9 +84,9 @@ pub const IST1_TOP: u64 = 0x7_B000;
 /// кладёт в .bss ниже ядра, обязано кончиться до неё.
 pub const HEAP_ADDR: u64 = 0x5_0000;
 
-pub const ABI_VERSION: u64 = 4;
+pub const ABI_VERSION: u64 = 5;
 
-// ---------- слоты ABI v4 (v3 + аргументы программы 17d) ----------
+// ---------- слоты ABI v5 (v4 + PID процесса, 18a) ----------
 
 pub const S_PRINT_STRING: u64 = 0; // (RBX=ptr CP866)
 pub const S_PRINT_UTF8: u64 = 1; // (RBX=ptr UTF-8)
@@ -102,6 +103,7 @@ pub const S_SET_CURSOR: u64 = 11; // (RBX=pos 0..1999) - но не выше ст
 pub const S_CLEAR: u64 = 12; // ()
 pub const S_EXIT: u64 = 13; // (RBX=код) - управление программе не вернётся
 pub const S_GET_ARGS: u64 = 14; // (RBX=buf, RCX=max) -> сколько байт скопировано / -1
+pub const S_GET_PID: u64 = 15; // () -> PID процесса (18a); 0 = процесса нет
 
 /// Вектор syscall-гейта.
 pub const VEC_SYSCALL: u64 = 0x30;
@@ -631,6 +633,7 @@ unsafe fn slot_result(fr: &mut Frame) -> u64 {
         }
         S_CLEAR => (scr().clear)(),
         S_GET_ARGS => return slot_get_args(a, b) as u64,
+        S_GET_PID => return procs::current_pid() as u64,
         S_EXIT => {
             // выход: назад в ring 3 не возвращаемся
             R_EXITED = true;

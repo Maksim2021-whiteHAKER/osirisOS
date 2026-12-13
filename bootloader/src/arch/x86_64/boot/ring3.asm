@@ -7,26 +7,43 @@
 ; в ОФС. Ядро 17a грузит её на 0x200000 и запускает через iretq.
 ;
 ; Контракт входа (аналог этапа 14, osapi.h):
-;   RBX = версия ABI (4), DS/ES/FS/GS = 0x1B,
+;   RBX = версия ABI (5), DS/ES/FS/GS = 0x1B,
 ;   SS:RSP = 0x1B:0x3F0000, RFLAGS.IF = 0.
 ; Вызов ядра: INT 0x30, RAX = слот, RBX/RCX/RDX = аргументы,
 ; результат в RAX. Слоты 0..12 + 13 = выход + 14 = аргументы
 ; программы (17d): RBX=буфер, RCX=max -> сколько байт скопировано.
+; 15 = PID процесса (18a): RAX = монотонный номер запуска.
 ; Код выхода = 42 + число байт аргументов (42 - тест ядра 17a t2).
 ; ============================================================
 [bits 64]
 [org 0x200000]
 
 _start:
-    ; проверка версии ABI (как требует osapi.h: program проверяет)
-    cmp rbx, 4
-    je .abi_ok
+    ; проверка версии ABI (как требует osapi.h: program проверяет);
+    ; минимум v5 (18a) - программа не обязана работать без слота PID
+    cmp rbx, 5
+    jb .abi_bad
+    jmp .abi_ok
+.abi_bad:
     mov rax, 13             ; выход
     mov rbx, 1              ; код 1 = не та версия ABI
     int 0x30
 .abi_ok:
     lea rbx, [msg_hi]       ; слот 1: print_utf8
     mov rax, 1
+    int 0x30
+
+    ; --- 18a: слот 15 - PID процесса из таблицы ядра ---
+    lea rbx, [msg_pid]
+    mov rax, 1              ; print_utf8
+    int 0x30
+    mov rax, 15             ; get_pid -> RAX
+    int 0x30
+    mov rbx, rax
+    mov rax, 2              ; print_uint
+    int 0x30
+    lea rbx, [msg_nl]
+    mov rax, 0              ; print_string (CP866)
     int 0x30
 
     ; слот 5: ofs_read("привет.txt", fbuf, 2048) -> размер
@@ -138,6 +155,7 @@ _start:
 ;     ОФС (проверено host-тестом 17a: ofs_find сравнивает байты
 ;     таблицы как есть) ---
 msg_hi:   db "Программа ring3.bin: работаю в КОЛЬЦЕ 3, вызовы ядра - int 0x30.", 10, 0
+msg_pid:  db "PID процесса: ", 0
 msg_file: db "Файл привет.txt прочитан из ОФС (размер): ", 0
 msg_free: db "Свободных блоков ОФС: ", 0
 msg_args: db "Аргументы программы: ", 0

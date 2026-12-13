@@ -1,6 +1,13 @@
-// osiris-kernel/src/main.rs - этап 17b: оболочка + запуск файлов.
+// osiris-kernel/src/main.rs - этап 18a: таблица процессов + ps.
+// На 17b-17d (оболочка, экран, аргументы/кавычки, кодировки) добавлена
+// настоящая таблица процессов (procs.rs): монотонный PID, имя файла,
+// аргументы, состояние и код выхода. cmd_run регистрирует процесс
+// до запуска и завершает после; слот 15 ABI (S_GET_PID) отдаёт PID
+// программе; команда ps печатает таблицу (Run/Exited/Failed).
+// Пока процесс ОДИН (запускается до конца) - таблица фундамент 18б/18в
+// (yield/контекст, затем вытесняющий планировщик). ABI поднят до v5.
 // После авто-тестов ядро НЕ останавливается в hlt, а даёт промпт
-// osiris>: ls/run/edit/type/del/kucha/cls/ver/help. `run` запускает
+// osiris>: ls/run/ps/edit/type/del/kucha/cls/ver/help. `run` запускает
 // ЛЮБОЙ файл ОФС в кольце 3 (путь 17a: чтение по имени ->
 // user::launch), падение программы возвращает ядро в промпт.
 // Имена с клавиатуры приходят в CP866 (декодер 16c) ->
@@ -16,7 +23,8 @@
 //   [17a] t2: ring3.bin в КОЛЬЦЕ 3 (вывод программы, Enter, exit 42)
 //   [17a] t3: привет.txt как код -> ПРОГРАММА ПАЛА, ядро живо
 //   17a: ring 3 3/3 OK (zashchita, ABI, izolyaciya)
-//   17b: obolochka gotova (help - komandy)
+//   18a: protsessy 3/3 OK (tablica, pid, perepolnenie)
+//   18a: obolochka gotova (help - komandy)
 //   osiris> _
 //
 // ВАЖНО: диск теперь живой (16d) - привет.txt меняется редактором,
@@ -36,6 +44,7 @@ mod ata;
 mod editor;
 mod kbd;
 mod ofs;
+mod procs;
 mod user;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -896,6 +905,32 @@ fn tests_16d() -> bool {
 
 // ---------- тесты ring 3 (17a) ----------
 
+/// 18a: полный цикл запуска программы в ring 3 - регистрация процесса
+/// (procs::spawn), подготовка слотов запуска (база курсора 17c,
+/// аргументы 17d), launch и finish в таблице. Возвращает (PID,
+/// результат); PID 0 = таблица полна, запуск не выполнялся.
+/// Код в PCB: Exited - код выхода, Faulted - вектор исключения,
+/// Killed - слот kill, NotLoaded - 0.
+unsafe fn run_pid(name: &[u8], bytes: &[u8], args: &[u8]) -> (u32, user::LaunchResult) {
+    let pid = procs::spawn(name, args.len());
+    if pid == 0 {
+        return (0, user::LaunchResult::NotLoaded("tablica polna"));
+    }
+    // 17c: граница слота set_cursor - стартовая позиция программы
+    user::set_launch_base(unsafe { CUR });
+    // 17d: строка аргументов для слота 14 (пустая -> слот вернёт 0)
+    user::set_launch_args(args);
+    let r = unsafe { user::launch(bytes) };
+    let (ok, code) = match r {
+        user::LaunchResult::Exited(c) => (true, c as u32),
+        user::LaunchResult::Faulted(v, _, _) => (false, v as u32),
+        user::LaunchResult::Killed(s, _) => (false, s as u32),
+        user::LaunchResult::NotLoaded(_) => (false, 0),
+    };
+    procs::finish(pid, ok, code);
+    (pid, r)
+}
+
 /// Читает файл из ОФС в Vec (для запуска в ring 3). Гард кучи (17b):
 /// буфер живёт в куче 64 КиБ - файл больше свободной кучи -> None
 /// (иначе OOM-паника ядра на Vec::resize; в 17a файлы были малы и
@@ -933,8 +968,7 @@ fn tests_17a() -> (bool, bool) {
             return (false, false);
         }
     };
-    user::set_launch_base(unsafe { CUR });
-    let r = unsafe { user::launch(&bytes) };
+    let (_, r) = unsafe { run_pid(NAME_RING3.as_bytes(), &bytes, b"") };
     match r {
         user::LaunchResult::Exited(42) => {
             kputs_c("[17a] t2 ring3 OK: vyhod 42, yadro zhivo (ring 0)\n", ATTR_OK);
@@ -978,7 +1012,7 @@ fn tests_17a() -> (bool, bool) {
             return (ok, false);
         }
     };
-    let r = unsafe { user::launch(&bytes) };
+    let (_, r) = unsafe { run_pid(NAME_PRIVET.as_bytes(), &bytes, b"") };
     match r {
         user::LaunchResult::Faulted(v, err, rip) => {
             print_fault(v, err, rip);
@@ -1005,6 +1039,66 @@ fn tests_17a() -> (bool, bool) {
         }
     }
     (ok, ok3)
+}
+
+// ---------- таблица процессов (18a) ----------
+
+/// Чистые проверки таблицы БЕЗ новых запусков ring 3: t1 сверяет
+/// записи, оставленные тестами 17a (t2 -> Exited 42 = PID 1, t3 ->
+/// Failed = PID 2); t2 - монотонность PID и переиспользование слотов;
+/// t3 - отказ при полной таблице (8 Run -> девятый spawn = 0).
+fn tests_18a() -> bool {
+    let mut ok = true;
+
+    // t1: таблица после 17a: PID 1 завершился кодом 42, PID 2 упал,
+    // исполняющихся нет
+    kputs_c("[18a] t1: tablitsa posle 17a (Exited 42 + Failed)... ", ATTR_DEF);
+    let t1 = procs::state_at(0) == procs::PState::Exited
+        && procs::pid_at(0) == 1
+        && procs::exit_code_at(0) == 42
+        && procs::state_at(1) == procs::PState::Failed
+        && procs::pid_at(1) == 2
+        && procs::current_pid() == 0
+        && procs::used_slots() == 2;
+    kputs_c(if t1 { "OK\n" } else { "FAIL\n" }, if t1 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t1;
+
+    // t2: 10 spawn/finish подряд: PID монотонно растёт (3..12, история
+    // не переиспользуется), слотов не больше 8
+    kputs_c("[18a] t2: 10x spawn/finish: pid monotonen, sloty <= 8... ", ATTR_DEF);
+    let mut t2 = true;
+    let mut last = 0;
+    for _ in 0..10 {
+        let pid = procs::spawn(b"18a-t.bin", 0);
+        t2 = t2 && pid > last && pid != 0;
+        last = pid;
+        t2 = t2 && procs::finish(pid, true, 7);
+    }
+    t2 = t2 && procs::used_slots() == 8 && procs::current_pid() == 0;
+    kputs_c(if t2 { "OK\n" } else { "FAIL\n" }, if t2 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t2;
+
+    // t3: переполнение - 8 spawn БЕЗ finish: все слоты Run, девятый
+    // spawn получает отказ (0). После проверки каждый процесс
+    // завершается - таблица снова осмысленна для ps.
+    kputs_c("[18a] t3: 8 Run -> 9-y spawn = 0 (otkaz)... ", ATTR_DEF);
+    let mut t3 = true;
+    let mut pids = [0u32; procs::MAX_PROC];
+    for k in 0..procs::MAX_PROC {
+        pids[k] = procs::spawn(b"18a-r.bin", 0);
+        t3 = t3 && pids[k] == last + 1 + k as u32;
+    }
+    t3 = t3 && procs::used_slots() == 8;
+    t3 = t3 && procs::current_pid() == pids[procs::MAX_PROC - 1];
+    t3 = t3 && procs::spawn(b"18a-r.bin", 0) == 0;
+    for k in 0..procs::MAX_PROC {
+        t3 = t3 && procs::finish(pids[k], true, 0);
+    }
+    t3 = t3 && procs::current_pid() == 0;
+    kputs_c(if t3 { "OK\n" } else { "FAIL\n" }, if t3 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t3;
+
+    ok
 }
 
 // ---------- интерактивный редактор ----------
@@ -1269,6 +1363,7 @@ fn cmd_help() {
     kputs_utf8("команды:\n");
     kputs_utf8("  ls            список файлов ОФС\n");
     kputs_utf8("  run <файл> [аргументы]   программа в ring 3 (слот 14)\n");
+    kputs_utf8("  ps            таблица процессов (PID, состояние)\n");
     kputs_utf8("  edit <файл>   редактор (без имени - привет.txt)\n");
     kputs_utf8("  type <файл>   показать содержимое файла\n");
     kputs_utf8("  del <файл>    удалить файл\n");
@@ -1360,14 +1455,18 @@ fn cmd_run(arg: &[u8]) {
         }
     };
     kbd::set_rus(false);
-    // 17c: граница слота set_cursor - стартовая позиция программы
-    user::set_launch_base(unsafe { CUR });
-    // 17d: строка аргументов для слота 14 (пустая -> слот вернёт 0)
-    user::set_launch_args(run_args);
-    let r = unsafe { user::launch(&bytes) };
+    // 18a: запуск через таблицу процессов - PID попадает в сообщение,
+    // слот 15 (S_GET_PID) и в ps
+    let (pid, r) = unsafe { run_pid(&name, &bytes, run_args) };
+    if pid == 0 {
+        kputs_utf8("таблица процессов полна (ps - список)\n");
+        return;
+    }
     match r {
         user::LaunchResult::Exited(code) => {
-            kputs_utf8("программа завершена, код ");
+            kputs_utf8("PID ");
+            kputdec(pid as usize);
+            kputs_utf8(": программа завершена, код ");
             kputdec(code as usize);
             kputs_utf8(", ядро живо\n");
         }
@@ -1571,9 +1670,57 @@ fn cmd_kucha() {
     kputs_utf8(" блоков\n");
 }
 
+/// ps: таблица процессов (18a). Каждая запись - строка: PID, имя
+/// файла (UTF-8 как в ОФС), состояние. Exited - история до
+/// переиспользования слота, Failed - упала/убита. В 18a живой
+/// процесс максимум один, поэтому к моменту ps Run-записей обычно
+/// нет - таблица работает как журнал запусков.
+fn cmd_ps() {
+    let mut shown = 0usize;
+    for i in 0..procs::MAX_PROC {
+        let st = procs::state_at(i);
+        if st == procs::PState::Free {
+            continue;
+        }
+        shown += 1;
+        kputs("PID ");
+        kputdec(procs::pid_at(i) as usize);
+        kputc(b' ', ATTR_DEF);
+        let mut nm = [0u8; 48];
+        let n = procs::name_at(i, &mut nm);
+        // имя в PCB - UTF-8 (как в таблице ОФС); на случай мусора -
+        // фолбэк на CP866-печать
+        match core::str::from_utf8(&nm[..n]) {
+            Ok(s) => kputs_utf8(s),
+            Err(_) => kputs_cp866(&nm[..n]),
+        }
+        kputs_utf8(" - ");
+        match st {
+            procs::PState::Run => kputs_utf8("работает\n"),
+            procs::PState::Exited => {
+                kputs_utf8("завершилась, код ");
+                kputdec(procs::exit_code_at(i) as usize);
+                kputs("\n");
+            }
+            procs::PState::Failed => {
+                kputs_utf8("упала/убита (");
+                kputdec(procs::exit_code_at(i) as usize);
+                kputs_utf8(")\n");
+            }
+            procs::PState::Free => {}
+        }
+    }
+    if shown == 0 {
+        kputs_utf8("процессов нет\n");
+    }
+    kputs_utf8("в таблице ");
+    kputdec(shown);
+    kputs_utf8(" из 8 слотов\n");
+}
+
 fn cmd_ver() {
-    kputs_utf8("OSIRIS 64-bit, этап 17d: аргументы и кавычки в оболочке\n");
-    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v4 17a/17d\n");
+    kputs_utf8("OSIRIS 64-bit, этап 18a: таблица процессов и PID\n");
+    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v5 17a/18a\n");
 }
 
 /// Исполнение одной команды (cmd в нижнем регистре, до 8 байт).
@@ -1593,6 +1740,7 @@ fn exec(line: &[u8]) {
         b"type" | b"cat" => cmd_type(arg),
         b"del" | b"rm" => cmd_del(arg),
         b"kucha" | b"free" => cmd_kucha(),
+        b"ps" | b"procs" => cmd_ps(),
         b"cls" | b"clear" => kclear(),
         b"ver" => cmd_ver(),
         _ => kputs_utf8("нет такой команды (help - список)\n"),
@@ -1602,7 +1750,7 @@ fn exec(line: &[u8]) {
 /// Оболочка вместо финального hlt: промпт возвращается после каждой
 /// команды - в том числе после запусков ring 3 и редактора.
 fn shell() -> ! {
-    kputs_c("17d: obolochka gotova (help - komandy)\n", ATTR_OK);
+    kputs_c("18a: obolochka gotova (help - komandy, ps - processy)\n", ATTR_OK);
     let mut line = [0u8; LINE_CAP];
     loop {
         clr_eol(); // 17c: промпт всегда на чистой строке экрана
@@ -1621,7 +1769,7 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 17d: argumenty programmy + kavychki v obolochke\n");
+    kputs("OSIRIS 18a: tablitsa protsessov + ps\n");
 
     // --- 17c-фикс: init_protection ДО set_screen_api! Stage2 входит с
     // CR4.OSFXSR=0, и ПЕРВАЯ SSE-инструкция (Box::new в set_screen_api
@@ -1709,6 +1857,14 @@ pub extern "C" fn _start() -> ! {
     kputs_c(
         if ok17a { "17a: ring 3 3/3 OK (zashchita, ABI, izolyaciya)\n" } else { "17a: FAIL - sm. stroki vyshe\n" },
         if ok17a { ATTR_OK } else { ATTR_ERR },
+    );
+
+    // --- 18a: таблица процессов (записи оставили тесты 17a;
+    //     новый ring 3 не запускаем - чистые проверки данных) ---
+    let ok18a = tests_18a();
+    kputs_c(
+        if ok18a { "18a: protsessy 3/3 OK (tablica, pid, perepolnenie)\n" } else { "18a: FAIL - sm. stroki vyshe\n" },
+        if ok18a { ATTR_OK } else { ATTR_ERR },
     );
 
     // --- 17b: оболочка вместо финального экрана (hlt): редактор
