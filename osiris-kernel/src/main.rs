@@ -1,17 +1,23 @@
-// osiris-kernel/src/main.rs - этап 18a: таблица процессов + ps.
-// На 17b-17d (оболочка, экран, аргументы/кавычки, кодировки) добавлена
-// настоящая таблица процессов (procs.rs): монотонный PID, имя файла,
-// аргументы, состояние и код выхода. cmd_run регистрирует процесс
-// до запуска и завершает после; слот 15 ABI (S_GET_PID) отдаёт PID
-// программе; команда ps печатает таблицу (Run/Exited/Failed).
-// Пока процесс ОДИН (запускается до конца) - таблица фундамент 18б/18в
-// (yield/контекст, затем вытесняющий планировщик). ABI поднят до v5.
+// osiris-kernel/src/main.rs - этап 18б: yield + два процесса (CR3).
+// На 18a (таблица процессов, PID, ps) добавлена кооперативная
+// многозадачность. ЯДРО ОСТАЁТСЯ НА 0x200000 (не-PIC: абсолютные
+// ссылки не позволяют байтовую релокацию - проверено, копия на
+// 0x100000 вешала ядро до первой печати); изоляция ring 3 -
+// ПАЙДЖИНГОМ ПРОЦЕССОВ: КАЖДЫЙ запуск (и одиночный run, и run A B)
+// идёт в СОБСТВЕННОЙ таблице страниц (build_proc_table): PD[1]
+// разбивается на 4K-страницы - образ ядра 0x200000-0x21E000
+// supervisor-identity (ring 3 не может ни читать, ни писать),
+// пользовательская зона 0x300000-0x400000 - личные страницы процесса
+// (U/S) на физический 2MiB-фрейм с 0x400000. Программы линкуются
+// на 0x300000 ([org 0x300000]). `run A B` запускает ДВЕ программы,
+// второй - синтетический контекст. Слот 16 ABI v6 - yield: сохранение
+// 22-qword Frame в PCB, планировщик round-robin, переключение CR3;
+// выход/падение с живыми соседями передаёт CPU следующему, последний
+// уходит в ядро (CR3
+// ядра восстановит leave_task). Аргументы слота 14 - ЛИЧНЫЕ (в PCB).
+// Одиночный run работает как в 17d-18a (identity, холостой yield).
 // После авто-тестов ядро НЕ останавливается в hlt, а даёт промпт
-// osiris>: ls/run/ps/edit/type/del/kucha/cls/ver/help. `run` запускает
-// ЛЮБОЙ файл ОФС в кольце 3 (путь 17a: чтение по имени ->
-// user::launch), падение программы возвращает ядро в промпт.
-// Имена с клавиатуры приходят в CP866 (декодер 16c) ->
-// ofs::cp866_to_utf8 -> таблица ОФС (хранит имена в UTF-8).
+// osiris>: ls/run/ps/edit/type/del/kucha/cls/ver/help.
 //
 // Ожидаемый вывод в QEMU:
 //   [17a] t1 GDT/IDT/TSS OK: str 0x28, sgdt/sidt nashe
@@ -24,7 +30,9 @@
 //   [17a] t3: привет.txt как код -> ПРОГРАММА ПАЛА, ядро живо
 //   17a: ring 3 3/3 OK (zashchita, ABI, izolyaciya)
 //   18a: protsessy 3/3 OK (tablica, pid, perepolnenie)
-//   18a: obolochka gotova (help - komandy)
+//   [18b] t1..t3 (dvoe.bin: yield, изоляция смерти, холостой yield)
+//   18b: mnohozadachnost 3/3 OK (yield, cr3, izolyaciya)
+//   18b: obolochka gotova (help - komandy, ps - processy)
 //   osiris> _
 //
 // ВАЖНО: диск теперь живой (16d) - привет.txt меняется редактором,
@@ -1101,6 +1109,93 @@ fn tests_18a() -> bool {
     ok
 }
 
+// ---------- многозадачность (18б) ----------
+
+const NAME_DVOE: &str = "dvoe.bin";
+
+/// PCB-проверки по PID: Exited с кодом / Failed.
+fn proc_exited(pid: u32, code: u32) -> bool {
+    match procs::slot_by_pid(pid) {
+        Some(s) => {
+            procs::state_at(s) == procs::PState::Exited && procs::exit_code_at(s) == code
+        }
+        None => false,
+    }
+}
+
+fn proc_failed(pid: u32) -> bool {
+    match procs::slot_by_pid(pid) {
+        Some(s) => procs::state_at(s) == procs::PState::Failed,
+        None => false,
+    }
+}
+
+/// t1: две копии dvoe.bin - yield чередует процессы, обе доходят до
+/// выхода с кодом 5. t2: dvoe.bin + привет.txt - привет.txt падает
+/// сразу (данные как код, #UD), dvoe доживает до выхода: изоляция
+/// смерти одного процесса от другого. t3: одиночный dvoe.bin -
+/// холостой yield (Ready нет) не ломает одиночный запуск.
+/// dvoe.bin нет в ОФС - все три пропускаются (не FAIL).
+fn tests_18b() -> bool {
+    let bytes = match unsafe { read_ofs_file(NAME_DVOE.as_bytes()) } {
+        Some(b) => b,
+        None => {
+            kputs_c("[18b] dvoe.bin net v OFS - propusk (mkofs fsroot)\n", ATTR_DEF);
+            return true;
+        }
+    };
+    let mut ok = true;
+
+    // t1: две копии dvoe.bin с yield
+    kputs_c("[18b] t1: dvoe.bin + dvoe.bin (yield, cr3)... ", ATTR_DEF);
+    let b2 = bytes.clone();
+    let (pid1, pid2, _) = unsafe {
+        user::launch_multi(
+            NAME_DVOE.as_bytes(),
+            &bytes,
+            b"",
+            NAME_DVOE.as_bytes(),
+            &b2,
+            b"",
+        )
+    };
+    let t1 = pid1 != 0 && pid2 != 0 && proc_exited(pid1, 5) && proc_exited(pid2, 5);
+    kputs_c(if t1 { "OK\n" } else { "FAIL\n" }, if t1 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t1;
+
+    // t2: dvoe.bin + привет.txt - смерть одного не мешает другому
+    kputs_c("[18b] t2: dvoe.bin + privet.txt (izolyaciya smerti)... ", ATTR_DEF);
+    let bp = match unsafe { read_ofs_file(NAME_PRIVET.as_bytes()) } {
+        Some(b) => b,
+        None => {
+            kputs_c("privet.txt ne chitayetsya - FAIL\n", ATTR_ERR);
+            return false;
+        }
+    };
+    let (pid3, pid4, _) = unsafe {
+        user::launch_multi(
+            NAME_DVOE.as_bytes(),
+            &bytes,
+            b"",
+            NAME_PRIVET.as_bytes(),
+            &bp,
+            b"",
+        )
+    };
+    let t2 = pid3 != 0 && pid4 != 0 && proc_exited(pid3, 5) && proc_failed(pid4);
+    kputs_c(if t2 { "OK\n" } else { "FAIL\n" }, if t2 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t2;
+
+    // t3: одиночный dvoe.bin - холостой yield
+    kputs_c("[18b] t3: odin dvoe.bin (holostoy yield)... ", ATTR_DEF);
+    let (_, r) = unsafe { run_pid(NAME_DVOE.as_bytes(), &bytes, b"") };
+    let t3 = matches!(r, user::LaunchResult::Exited(5));
+    kputs_c(if t3 { "OK\n" } else { "FAIL\n" }, if t3 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t3;
+
+    ok
+}
+
 // ---------- интерактивный редактор ----------
 
 fn draw_editor(d: &mut editor::EdDoc, hint: &str, title: &[u8]) {
@@ -1363,6 +1458,7 @@ fn cmd_help() {
     kputs_utf8("команды:\n");
     kputs_utf8("  ls            список файлов ОФС\n");
     kputs_utf8("  run <файл> [аргументы]   программа в ring 3 (слот 14)\n");
+    kputs_utf8("  run A B       две программы с yield (18б, A и B - файлы)\n");
     kputs_utf8("  ps            таблица процессов (PID, состояние)\n");
     kputs_utf8("  edit <файл>   редактор (без имени - привет.txt)\n");
     kputs_utf8("  type <файл>   показать содержимое файла\n");
@@ -1437,6 +1533,20 @@ fn cmd_run(arg: &[u8]) {
             return;
         }
     };
+    // 18б: `run A B` - ДВЕ программы с yield (A и B - файлы ОФС).
+    // Хвост после первого имени похож на файл -> второй запуск:
+    // "run dvoe.bin dvoe.bin". Не файл (например "привет, мир") -
+    // обычные аргументы одной программы (17d), как раньше.
+    if !run_args.is_empty() {
+        if let Ok((narg2, _)) = ofs::split_arg(run_args) {
+            if let Some(n2) = ofs::arg_to_name(narg2) {
+                if ofs::ofs_find(&n2).is_some() {
+                    cmd_run_two(&name, &n2);
+                    return;
+                }
+            }
+        }
+    }
     let size = ofs::entry_size(i);
     let buf_len = ((size + 511) / 512) * 512;
     if size == 0 {
@@ -1482,6 +1592,73 @@ fn cmd_run(arg: &[u8]) {
             kputs_utf8("не запущена: ");
             kputs(w);
             kputs("\n");
+        }
+    }
+}
+
+/// run A B (18б): две программы, каждая в СВОЁМ адресном пространстве
+/// (личные CR3 и 2MiB-фрейм), чередование через yield (слот 16).
+/// P1 стартует сразу, P2 - при первом переключении. Итоги - по PCB
+/// обеих: launch_multi возвращает (pid1, pid2, последний результат).
+/// Аргументы при двух программах не передаются (обе без аргументов).
+fn cmd_run_two(name1: &[u8], name2: &[u8]) {
+    let b1 = match unsafe { read_ofs_file(name1) } {
+        Some(b) => b,
+        None => {
+            kputs_utf8("ошибка чтения первой программы\n");
+            return;
+        }
+    };
+    let b2 = match unsafe { read_ofs_file(name2) } {
+        Some(b) => b,
+        None => {
+            kputs_utf8("ошибка чтения второй программы\n");
+            return;
+        }
+    };
+    kbd::set_rus(false);
+    let n1 = name1.to_vec();
+    let n2 = name2.to_vec();
+    let (pid1, pid2, r) = unsafe { user::launch_multi(&n1, &b1, b"", &n2, &b2, b"") };
+    match r {
+        user::LaunchResult::NotLoaded(w) => {
+            kputs_utf8("не запущено: ");
+            kputs(w);
+            kputs("\n");
+            return;
+        }
+        _ => {}
+    }
+    for (pid, _nm) in [(pid1, name1), (pid2, name2)] {
+        if pid == 0 {
+            continue;
+        }
+        let sl = match procs::slot_by_pid(pid) {
+            Some(sl) => sl,
+            None => continue,
+        };
+        let mut nbuf = [0u8; 48];
+        let nl = procs::name_at(sl, &mut nbuf);
+        kputs("PID ");
+        kputdec(pid as usize);
+        kputc(b' ', ATTR_DEF);
+        match core::str::from_utf8(&nbuf[..nl]) {
+            Ok(s) => kputs_utf8(s),
+            Err(_) => kputs_cp866(&nbuf[..nl]),
+        }
+        kputs_utf8(": ");
+        match procs::state_at(sl) {
+            procs::PState::Exited => {
+                kputs_utf8("завершена, код ");
+                kputdec(procs::exit_code_at(sl) as usize);
+                kputs("\n");
+            }
+            procs::PState::Failed => {
+                kputs_utf8("упала/убита (");
+                kputdec(procs::exit_code_at(sl) as usize);
+                kputs_utf8(")\n");
+            }
+            _ => kputs_utf8("не завершилась\n"),
         }
     }
 }
@@ -1697,6 +1874,7 @@ fn cmd_ps() {
         kputs_utf8(" - ");
         match st {
             procs::PState::Run => kputs_utf8("работает\n"),
+            procs::PState::Ready => kputs_utf8("готов, ждёт CPU\n"),
             procs::PState::Exited => {
                 kputs_utf8("завершилась, код ");
                 kputdec(procs::exit_code_at(i) as usize);
@@ -1719,8 +1897,8 @@ fn cmd_ps() {
 }
 
 fn cmd_ver() {
-    kputs_utf8("OSIRIS 64-bit, этап 18a: таблица процессов и PID\n");
-    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v5 17a/18a\n");
+    kputs_utf8("OSIRIS 64-bit, этап 18б: yield и два процесса (CR3)\n");
+    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v6 17a/18б\n");
 }
 
 /// Исполнение одной команды (cmd в нижнем регистре, до 8 байт).
@@ -1750,7 +1928,7 @@ fn exec(line: &[u8]) {
 /// Оболочка вместо финального hlt: промпт возвращается после каждой
 /// команды - в том числе после запусков ring 3 и редактора.
 fn shell() -> ! {
-    kputs_c("18a: obolochka gotova (help - komandy, ps - processy)\n", ATTR_OK);
+    kputs_c("18b: obolochka gotova (help - komandy, ps - processy)\n", ATTR_OK);
     let mut line = [0u8; LINE_CAP];
     loop {
         clr_eol(); // 17c: промпт всегда на чистой строке экрана
@@ -1769,7 +1947,7 @@ pub extern "C" fn _start() -> ! {
     allocator::init_heap();
 
     kclear();
-    kputs("OSIRIS 18a: tablitsa protsessov + ps\n");
+    kputs("OSIRIS 18b: yield i dva processa (CR3)\n");
 
     // --- 17c-фикс: init_protection ДО set_screen_api! Stage2 входит с
     // CR4.OSFXSR=0, и ПЕРВАЯ SSE-инструкция (Box::new в set_screen_api
@@ -1865,6 +2043,14 @@ pub extern "C" fn _start() -> ! {
     kputs_c(
         if ok18a { "18a: protsessy 3/3 OK (tablica, pid, perepolnenie)\n" } else { "18a: FAIL - sm. stroki vyshe\n" },
         if ok18a { ATTR_OK } else { ATTR_ERR },
+    );
+
+    // --- 18б: две программы с личными CR3 и yield (нужен dvoe.bin
+    //     в ОФС; нет - пропускается) ---
+    let ok18b = tests_18b();
+    kputs_c(
+        if ok18b { "18b: mnohozadachnost 3/3 OK (yield, cr3, izolyaciya)\n" } else { "18b: FAIL - sm. stroki vyshe\n" },
+        if ok18b { ATTR_OK } else { ATTR_ERR },
     );
 
     // --- 17b: оболочка вместо финального экрана (hlt): редактор

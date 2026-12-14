@@ -64,14 +64,17 @@ pub const SEL_UDATA: u16 = 0x18;
 pub const SEL_UCODE: u16 = 0x20;
 pub const SEL_TSS: u16 = 0x28;
 
-/// Загрузка программы (PD[1] страниц stage2: 0x200000-0x400000, U/S).
-pub const PROG_ADDR: u64 = 0x20_0000;
-/// Предел размера программы (стек юзера выше 0x300000).
+/// Загрузка программы (18б: личные страницы процесса, PT[256..511]
+/// таблицы процесса - VMA 0x300000-0x400000, U/S; образ ядра
+/// 0x200000-0x21E000 в тех же таблицах supervisor - ring 3 не видит).
+pub const PROG_ADDR: u64 = 0x30_0000;
+/// Предел размера программы (стек юзера выше 0x3F0000... ниже -
+/// программа растёт вверх от 0x300000, стек вниз от 0x3F0000).
 pub const PROG_MAX: u64 = 0x10_0000;
 /// Верх пользовательского стека.
 pub const USER_STACK_TOP: u64 = 0x3F_0000;
-/// Диапазон валидных указателей ring 3 (вся PD[1]).
-pub const USER_LO: u64 = 0x20_0000;
+/// Диапазон валидных указателей ring 3 (пользовательская зона PT).
+pub const USER_LO: u64 = 0x30_0000;
 pub const USER_HI: u64 = 0x40_0000;
 
 /// Стек syscall/fault (rsp0 в TSS) - в supervisor-странице 0:
@@ -84,9 +87,9 @@ pub const IST1_TOP: u64 = 0x7_B000;
 /// кладёт в .bss ниже ядра, обязано кончиться до неё.
 pub const HEAP_ADDR: u64 = 0x5_0000;
 
-pub const ABI_VERSION: u64 = 5;
+pub const ABI_VERSION: u64 = 6;
 
-// ---------- слоты ABI v5 (v4 + PID процесса, 18a) ----------
+// ---------- слоты ABI v6 (v5 + yield, 18б) ----------
 
 pub const S_PRINT_STRING: u64 = 0; // (RBX=ptr CP866)
 pub const S_PRINT_UTF8: u64 = 1; // (RBX=ptr UTF-8)
@@ -104,6 +107,7 @@ pub const S_CLEAR: u64 = 12; // ()
 pub const S_EXIT: u64 = 13; // (RBX=код) - управление программе не вернётся
 pub const S_GET_ARGS: u64 = 14; // (RBX=buf, RCX=max) -> сколько байт скопировано / -1
 pub const S_GET_PID: u64 = 15; // () -> PID процесса (18a); 0 = процесса нет
+pub const S_YIELD: u64 = 16; // () -> 0; уступить CPU следующему Ready (18б)
 
 /// Вектор syscall-гейта.
 pub const VEC_SYSCALL: u64 = 0x30;
@@ -257,6 +261,53 @@ pub static mut IDT: [IdtEntry; IDT_LEN] = [IdtEntry {
 pub static mut GDT_DESC: [u8; 10] = [0; 10];
 #[no_mangle]
 pub static mut IDT_DESC: [u8; 10] = [0; 10];
+
+// ---------- 18б: таблицы страниц ядра и процессов ----------
+
+// 18б, ИСПРАВЛЕНИЕ: НЕ релоцируем ядро. Ядро собрано не-PIC - LLVM
+// ставит АБСОЛЮТНЫЕ ссылки на статики/.rodata (mov rdi, imm32 по
+// адресам линковки 0x20xxxx); копия образа на 0x100000 рассыпается
+// (проверено на железе: копия стартовала, диагностика A/B горела,
+// ядро висело до первой печати - статик в старом мусорном .bss).
+// Изоляция ring 3 - ПАЙДЖИНГОМ ПРОЦЕССОВ (build_proc_table): PD[1]
+// разбивается на 4K-страницы - VMA 0x200000-0x21E000 (образ ядра:
+// код+data+bss) отображается supervisor-identity в КАЖДОЙ таблице
+// (ring 3 не может ни читать, ни писать), а пользовательская зона
+// 0x300000-0x400000 (PT[256..511], 1 МиБ) - личные страницы процесса
+// (U/S) на физический 2MiB-фрейм. Программа линкуется на 0x300000
+// ([org 0x300000]), стек юзера 0x3F0000. ЯДРО исполняется в ЛЮБОЙ
+// таблице (identity-часть везде) - переключение CR3 только при
+// переключении процессов (yield/exit), не на входе syscall.
+#[no_mangle]
+pub static mut K_CR3: u64 = 0; // таблицы stage2 - leave_task возвращает его
+static mut K_PML4: u64 = 0;
+static mut K_PDPT: u64 = 0;
+static mut K_PD: u64 = 0;
+
+/// Пул страниц таблиц процессов: 4 страницы (PML4+PDPT+PD+PT = 16 КиБ)
+/// на процесс, 8 процессов = 128 КиБ (0x16000..0x36000). Зона свободна:
+/// таблицы stage2 кончились на 0x14FFF, heap начинается с 0x50000.
+const PROC_TAB_POOL: u64 = 0x1_6000;
+const PROC_TAB_POOL_END: u64 = 0x4_0000;
+static mut PROC_TAB_NEXT: u64 = PROC_TAB_POOL;
+
+/// Пользовательские 2MiB-фреймы: с 0x400000 по 0x200000 на процесс
+/// (VMA 0x300000 -> страницы фрейма; стек юзера 0x3F0000 - внутри).
+/// 8 фреймов до 0x2000000 - в пределах 30 МБ RAM. После завершения
+/// запуска фрейм и таблицы возвращаются в стеки свободных.
+const USER_FRAME_BASE: u64 = 0x40_0000;
+const USER_FRAME_END: u64 = 0x200_0000;
+static mut USER_FRAME_NEXT: u64 = USER_FRAME_BASE;
+static mut FRAME_FREE: [u64; 8] = [0; 8];
+static mut FRAME_FREE_N: usize = 0;
+static mut TAB_FREE: [u64; 8] = [0; 8];
+static mut TAB_FREE_N: usize = 0;
+
+/// Граница образа ядра: 0x21D0F0 (конец .bss), округляем вверх до
+/// 4K-страницы -> PT[0..30) supervisor (0x200000..0x21E000).
+const KERN_PAGES: u64 = 30;
+/// Первый 4K-индекс пользовательской зоны в PT (VMA 0x300000).
+const USER_PT_FIRST: u64 = 256; // (0x300000-0x200000)/0x1000
 
 // ---------- чистые сборщики таблиц (тестируются на host'е) ----------
 
@@ -433,15 +484,21 @@ pub fn set_launch_base(pos: usize) {
 /// `run prog.bin привет, мир` -> всё после имени файла. Ядро хранит
 /// строку у себя (CP866, до CAP_ARGS), программа читает её слотом
 /// S_GET_ARGS в свой буфер - как ofs_read, без новых страниц юзера.
+/// 18б: строка пишется и в PCB ТЕКУЩЕГО процесса - у каждого
+/// процесса свои аргументы; глобальные ARGS остаются для
+/// совместимости (host-тесты, процессы отсутствуют).
 static mut ARGS: [u8; CAP_ARGS] = [0; CAP_ARGS];
 static mut ARGS_LEN: usize = 0;
 
 /// Задать аргументы следующего запуска (main.rs перед user::launch).
+/// 18б: пишутся и в PCB текущего процесса (spawn уже поставил
+/// CURRENT), и в глобальные ARGS - слот 14 читает из PCB.
 pub fn set_launch_args(a: &[u8]) {
     unsafe {
         let n = a.len().min(CAP_ARGS);
         ARGS[..n].copy_from_slice(&a[..n]);
         ARGS_LEN = n;
+        procs::set_args_current(&a[..n]);
     }
 }
 
@@ -577,14 +634,19 @@ unsafe fn slot_ofs_delete(name_p: u64) -> i64 {
 /// Слот 14 (17d): скопировать строку аргументов программы в буфер
 /// пользователя. RBX=buf, RCX=max -> сколько байт скопировано;
 /// -1 = плохой буфер (вне памяти юзера) или max = 0. Аргументов нет -
-/// вернётся 0. Сама строка лежит в ЯДРЕ (ARGS), поэтому валидируется
-/// только буфер юзера - как в ofs_read. pub - host-тест 17d.
+/// вернётся 0. 18б: аргументы берутся из PCB ТЕКУЩЕГО процесса
+/// (личная строка); если процесса нет (host-тесты) - глобальные ARGS.
+/// Только буфер юзера - как в ofs_read. pub - host-тест 17d.
 /// Валидация ВЕСЬ диапазона buf..buf+max (не только первого байта):
 /// буфер у самой границы 0x3FFFFF не должен дать копирование за
 /// USER_HI в область ядра.
 pub unsafe fn slot_get_args(buf: u64, max: u64) -> i64 {
     if max == 0 || !user_range_ok(buf, max) {
         return -1;
+    }
+    // 18б: у каждого процесса своя строка в PCB
+    if procs::current_slot().is_some() {
+        return procs::args_copy_current(buf as *mut u8, max as usize) as i64;
     }
     let n = unsafe { ARGS_LEN };
     let n = (n as u64).min(max) as usize;
@@ -608,11 +670,15 @@ unsafe fn slot_result(fr: &mut Frame) -> u64 {
     match fr.rax {
         S_PRINT_STRING => match user_cstr(a, CAP_PRINT) {
             Some(s) => (scr().out_cp866)(&s),
-            None => kill(fr, S_PRINT_STRING, a),
+            None => {
+                kill(fr, S_PRINT_STRING, a);
+            }
         },
         S_PRINT_UTF8 => match user_cstr(a, CAP_PRINT) {
             Some(s) => (scr().out_utf8)(&s),
-            None => kill(fr, S_PRINT_UTF8, a),
+            None => {
+                kill(fr, S_PRINT_UTF8, a);
+            }
         },
         S_PRINT_UINT => (scr().out_uint)(a),
         S_PRINT_INT => (scr().out_int)(a as i64),
@@ -634,28 +700,128 @@ unsafe fn slot_result(fr: &mut Frame) -> u64 {
         S_CLEAR => (scr().clear)(),
         S_GET_ARGS => return slot_get_args(a, b) as u64,
         S_GET_PID => return procs::current_pid() as u64,
+        S_YIELD => {
+            // 18б: уступить CPU. Если есть Ready-сосед - фрейм и CR3
+            // переключаются на него (iretq уйдёт в ДРУГОЙ процесс);
+            // если нет - холостой yield: продолжение текущего.
+            sched_yield(fr);
+            return 0;
+        }
         S_EXIT => {
-            // выход: назад в ring 3 не возвращаемся
-            R_EXITED = true;
-            R_KILLED = false;
-            R_CODE = a;
-            leave_task();
+            // выход: текущему - Exited(code); живым соседям - CPU
+            // по кругу; последний - leave_task (в ядро, CR3 ядра)
+            task_exit(fr, true, a, 0, 0, 0, 0);
+            // при переключении управление уже уходит соседу через iretq
         }
         _ => return (-1i64) as u64, // неизвестный слот
     }
     0
 }
 
-/// Плохой указатель/строка в слоте: программа убита, управление
-/// программе не возвращается.
-unsafe fn kill(fr: &Frame, slot: u64, addr: u64) -> ! {
-    R_EXITED = false;
-    R_KILLED = true;
-    R_SLOT = slot;
-    R_ADDR = addr;
-    R_VECTOR = fr.vector;
-    R_RIP = fr.rip;
-    leave_task();
+/// Плохой указатель/строка в слоте: программа убита. 18б: если есть
+/// живые соседи - управление уходит им; иначе - в ядро.
+unsafe fn kill(fr: &mut Frame, slot: u64, addr: u64) -> u64 {
+    task_exit(fr, false, slot, slot, addr, fr.vector, fr.err);
+    0
+}
+
+// ---------- 18б: планировщик (кооперативный) ----------
+
+unsafe fn write_cr3(v: u64) {
+    core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack), options(preserves_flags));
+}
+
+/// Загрузить контекст слота в фрейм прерывания (22 qwords).
+unsafe fn load_ctx_into(fr: &mut Frame, slot: usize) {
+    let mut ctx = [0u64; procs::CTX_WORDS];
+    procs::ctx_copy(slot, &mut ctx);
+    core::ptr::copy_nonoverlapping(
+        ctx.as_ptr(),
+        fr as *mut Frame as *mut u64,
+        procs::CTX_WORDS,
+    );
+}
+
+/// Сохранить фрейм прерывания в PCB слота.
+unsafe fn save_ctx_from(fr: &Frame, slot: usize) {
+    let mut ctx = [0u64; procs::CTX_WORDS];
+    core::ptr::copy_nonoverlapping(
+        fr as *const Frame as *const u64,
+        ctx.as_mut_ptr(),
+        procs::CTX_WORDS,
+    );
+    procs::set_ctx(slot, &ctx);
+}
+
+/// Слот 16 (yield): сохранить контекст текущего, найти Ready и
+/// переключиться (фрейм + CR3). Ready нет - холостой возврат.
+unsafe fn sched_yield(fr: &mut Frame) {
+    let cur = match procs::current_slot() {
+        Some(i) => i,
+        None => return, // yield вне процесса - холостой
+    };
+    save_ctx_from(fr, cur);
+    match procs::pick_next(cur) {
+        Some(nx) => {
+            procs::switch_to(cur, nx); // cur Run->Ready, nx Ready->Run
+            load_ctx_into(fr, nx);
+            write_cr3(procs::cr3_at(nx));
+            // rax = 0 поставит abi_dispatch (результат yield у обоих)
+        }
+        None => {
+            // остаёмся: состояние Run не менялось, контекст уже в PCB -
+            // перечитаем его же в фрейм (без изменений по сути)
+            load_ctx_into(fr, cur);
+        }
+    }
+}
+
+/// Общий путь завершения процесса (exit слот 13, kill, падение):
+/// finish в PCB, затем - живому соседу CPU (контекст + CR3), а если
+/// соседей нет - leave_task (CR3 ядра восстановит leave_task-asm).
+/// ok=true -> Exited(code); ok=false, kslot>0 -> Killed(slot, addr);
+/// ok=false, kslot=0 -> Faulted(vector, err, rip).
+unsafe fn task_exit(
+    fr: &mut Frame,
+    ok: bool,
+    code: u64,
+    kslot: u64,
+    addr: u64,
+    vector: u64,
+    err: u64,
+) {
+    // статики результата: финальный выход уйдёт в collect_result
+    if ok {
+        R_EXITED = true;
+        R_KILLED = false;
+        R_CODE = code;
+    } else if kslot != 0 {
+        R_EXITED = false;
+        R_KILLED = true;
+        R_SLOT = kslot;
+        R_ADDR = addr;
+        R_VECTOR = vector;
+        R_RIP = fr.rip;
+    } else {
+        R_EXITED = false;
+        R_KILLED = false;
+        R_VECTOR = vector;
+        R_ERR = err;
+        R_RIP = fr.rip;
+    }
+    // PCB: текущий -> Exited/Failed
+    let died_slot = procs::current_slot();
+    procs::finish_current(ok, code as u32);
+    // планировщик: Ready-сосед?
+    let died = died_slot.unwrap_or(0);
+    if let Some(nx) = procs::pick_next(died) {
+        load_ctx_into(fr, nx);
+        write_cr3(procs::cr3_at(nx));
+        procs::adopt_next(nx); // Ready -> Run, CURRENT_PID = pid(nx)
+        // rax = 0 поставит abi_dispatch (pending syscall соседа - его yield)
+        return;
+    }
+    leave_task(); // -> ! : CR3 ядра + return_to_kernel
 }
 
 // ---------- пути выхода в ядро ----------
@@ -692,6 +858,11 @@ unsafe fn leave_task() -> ! {
 #[cfg(not(target_os = "linux"))]
 unsafe fn leave_task() -> ! {
     core::arch::asm!(
+        // 18б: последним ушедшим процессом вернуть таблицы ядра -
+        // дальнейший Rust-код ядра (сборка результатов, печать) идёт
+        // под K_CR3, а не под таблицей умершего процесса
+        "mov rax, [rip+K_CR3]",
+        "mov cr3, rax",
         "jmp {}",
         sym lowlevel::return_to_kernel,
         options(noreturn)
@@ -710,23 +881,19 @@ unsafe fn enter_user(_rip: u64, _rsp: u64, _version: u64) {
     std::panic::panic_any("enter_user на host не выполняется");
 }
 
-/// Запускает байты программы в ring 3 (на PROG_ADDR). Хвост первого
+/// Запускает байты программы в ring 3 (18б: в СОБСТВЕННОЙ таблице
+/// страниц - как launch_multi, см. build_proc_table). Хвост первого
 /// сектора после программы - нулями: байт 0x00 у x86 = add [rax], al
-/// при RAX=0, а 0 - supervisor-страница -> гарантированный PF,
-/// если исполнение ушло за конец программы.
+/// при RAX=0, а адрес 0 - supervisor-страница -> гарантированный PF,
+/// если исполнение ушло за конец программы. Фрейм и таблица
+/// возвращаются в стеки свободных после завершения.
 pub unsafe fn launch(bytes: &[u8]) -> LaunchResult {
     if bytes.is_empty() || bytes.len() as u64 > PROG_MAX {
         return LaunchResult::NotLoaded("razmer");
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), PROG_ADDR as *mut u8, bytes.len());
-        // нулевой хвост до границы сектора (стоп-пад для runaway-кода)
-        let tail = PROG_ADDR + bytes.len() as u64;
-        let sector_end = (PROG_ADDR + 512) & !511;
-        if tail < sector_end {
-            core::ptr::write_bytes(tail as *mut u8, 0, (sector_end - tail) as usize);
-        }
-        // сброс статусов предыдущего запуска
+        // сброс статусов предыдущего запуска - ДО host-гварда:
+        // host-тест t4.2 проверяет, что launch сбросил аргументы
         R_EXITED = false;
         R_KILLED = false;
         R_CODE = 0;
@@ -738,8 +905,278 @@ pub unsafe fn launch(bytes: &[u8]) -> LaunchResult {
         // аргументы: без явного set_launch_args запуск БЕЗ аргументов -
         // старая строка предыдущего run не должна дожить до нового
         ARGS_LEN = 0;
+        // 18б, host-гвард: тело запуска трогает пейджинг (build_proc_table
+        // читает K_PML4, которого на host нет) - паникуем до него, чтобы
+        // тест t4.1 получил панику, а не сегфолт
+        #[cfg(target_os = "linux")]
+        {
+            std::panic::panic_any("launch на host не выполняется (paging)");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let f = alloc_user_frame();
+            if f == 0 {
+                return LaunchResult::NotLoaded("pamyat");
+            }
+            let t = build_proc_table(f);
+            if t == 0 {
+                free_pair(f, 0, 0, 0);
+                return LaunchResult::NotLoaded("tablicy");
+            }
+            // контент - под CR3 процесса (VMA 0x300000 -> его личный фрейм)
+            write_cr3(t);
+            copy_prog_under(bytes);
+            enter_user(PROG_ADDR, USER_STACK_TOP, ABI_VERSION);
+            let r = collect_result();
+            free_pair(f, t, 0, 0);
+            r
+        }
+    }
+}
+
+// ---------- 18б: кооперативная многозадачность ----------
+
+/// Копия программы в адресное пространство процесса: под CR3 процесса
+/// VMA 0x300000 указывает на его личные страницы (фрейм 0x400000+).
+/// Хвост сектора - нулями (стоп-пад runaway-кода, как в launch).
+unsafe fn copy_prog_under(bytes: &[u8]) {
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), PROG_ADDR as *mut u8, bytes.len());
+        let tail = PROG_ADDR + bytes.len() as u64;
+        let sector_end = (PROG_ADDR + 512) & !511;
+        if tail < sector_end {
+            core::ptr::write_bytes(tail as *mut u8, 0, (sector_end - tail) as usize);
+        }
+    }
+}
+
+/// 4 страницы (PML4+PDPT+PD+PT) из пула таблиц процессов.
+unsafe fn alloc_proc_pages() -> u64 {
+    unsafe {
+        if TAB_FREE_N > 0 {
+            TAB_FREE_N -= 1;
+            return TAB_FREE[TAB_FREE_N];
+        }
+        let base = PROC_TAB_NEXT;
+        if base + 0x4000 > PROC_TAB_POOL_END {
+            return 0; // пул исчерпан (8 процессов)
+        }
+        PROC_TAB_NEXT += 0x4000;
+        base
+    }
+}
+
+/// 2MiB-пользовательский фрейм из арены 0x400000..0x2000000.
+unsafe fn alloc_user_frame() -> u64 {
+    unsafe {
+        if FRAME_FREE_N > 0 {
+            FRAME_FREE_N -= 1;
+            return FRAME_FREE[FRAME_FREE_N];
+        }
+        let f = USER_FRAME_NEXT;
+        if f + 0x20_0000 > USER_FRAME_END {
+            return 0;
+        }
+        USER_FRAME_NEXT += 0x20_0000;
+        f
+    }
+}
+
+/// Возврат ресурсов пары в стеки свободных (после её завершения).
+unsafe fn free_pair(f1: u64, t1: u64, f2: u64, t2: u64) {
+    unsafe {
+        if f1 != 0 && FRAME_FREE_N < 8 {
+            FRAME_FREE[FRAME_FREE_N] = f1;
+            FRAME_FREE_N += 1;
+        }
+        if f2 != 0 && FRAME_FREE_N < 8 {
+            FRAME_FREE[FRAME_FREE_N] = f2;
+            FRAME_FREE_N += 1;
+        }
+        if t1 != 0 && TAB_FREE_N < 8 {
+            TAB_FREE[TAB_FREE_N] = t1;
+            TAB_FREE_N += 1;
+        }
+        if t2 != 0 && TAB_FREE_N < 8 {
+            TAB_FREE[TAB_FREE_N] = t2;
+            TAB_FREE_N += 1;
+        }
+    }
+}
+
+/// Таблица страниц процесса: копия таблиц ядра, где ПЕРЕПРИСВАИВАЕТСЯ
+/// ВСЯ ЦЕПОЧКА (18б, поймано в QEMU: без этого PDPT[0] копии указывал
+/// на stage2-шный PD - патч PD[1] делался в осиротевшей странице, все
+/// процессы жили в общем identity-пространстве: в t2 копия privet
+/// затирала байты dvoe в физических 0x300000, P1 падал #UD на первом
+/// fetch, тест "изоляция смерти" - FAIL без единой печати):
+///   PML4[0] -> НАША копия PDPT;  PDPT[0] -> НАША копия PD;
+///   PD[1] -> НАШ PT (4K-страницы). U/S СТОИТ НА УРОВНЕ PD[1] (U/S -
+/// AND по всем уровням: без него все страницы под PT - supervisor,
+/// и программа в ring 3 ловит #PF на первом же fetch):
+///   PT[0..30) - образ ядра 0x200000-0x21E000 supervisor (P|W, U/S=0);
+///   PT[30..256) - дыра 0x21E000-0x300000 (отсутствуют);
+///   PT[256..512) - пользовательская зона 0x300000-0x400000 (P|W|U)
+///   на личный 2MiB-фрейм. Возвращает CR3 процесса; 0 - пул исчерпан.
+unsafe fn build_proc_table(frame: u64) -> u64 {
+    unsafe {
+        let base = alloc_proc_pages();
+        if base == 0 {
+            return 0;
+        }
+        let pml4 = base;
+        let pdpt = base + 0x1000;
+        let pd = base + 0x2000;
+        let pt = base + 0x3000;
+        copy_page(pml4, K_PML4);
+        copy_page(pdpt, K_PDPT);
+        copy_page(pd, K_PD);
+        zero_page(pt);
+        // переприсваиваем цепочку на СВОИ копии (P|W|U, как в 17c-контракте)
+        let pml4e = pml4 as *mut u64;
+        pml4e.write_volatile(pdpt | 0x07); // PML4[0] -> наша копия PDPT
+        let pdpte = pdpt as *mut u64;
+        pdpte.write_volatile(pd | 0x07); // PDPT[0] -> наша копия PD
+        let pde = (pd as *mut u64).add(1);
+        pde.write_volatile(pt | 0x07); // PD[1] -> наш PT; U/S обязан быть
+        // здесь: без него ВСЕ страницы под PT - supervisor
+        let pte = pt as *mut u64;
+        // PT[0..30): образ ядра - supervisor identity (P|W, U/S=0)
+        for i in 0..KERN_PAGES {
+            pte.add(i as usize).write_volatile((0x20_0000 + i * 0x1000) | 0x03);
+        }
+        // PT[30..256): дыра 0x21E000-0x300000 - нули (отсутствуют)
+        // PT[256..512): пользовательская зона - личный фрейм (P|W|U)
+        for i in USER_PT_FIRST..512u64 {
+            let off = (i - USER_PT_FIRST) * 0x1000;
+            pte.add(i as usize).write_volatile((frame + off) | 0x07);
+        }
+        pml4
+    }
+}
+
+/// Обнуление страницы 4 КиБ volatile-циклом.
+unsafe fn zero_page(page: u64) {
+    unsafe {
+        let p = page as *mut u64;
+        for i in 0..512 {
+            p.add(i).write_volatile(0);
+        }
+    }
+}
+
+/// Копия страницы 4 КиБ volatile-циклом (memcpy снизится в вызов,
+/// а наш memcpy - volatile-цикл; для таблиц страниц важно видеть
+/// записи сразу).
+unsafe fn copy_page(dst: u64, src: u64) {
+    unsafe {
+        let d = dst as *mut u64;
+        let s = src as *const u64;
+        for i in 0..512 {
+            d.add(i).write_volatile(s.add(i).read_volatile());
+        }
+    }
+}
+
+/// Синтетический контекст первого запуска (как контракт enter_user):
+/// RBX = версия ABI, rip = PROG_ADDR, cs/ss = user, rflags = IF=0,
+/// rsp = верх стека юзера. Порядок полей = Frame.
+fn synthetic_ctx() -> [u64; procs::CTX_WORDS] {
+    let mut ctx = [0u64; procs::CTX_WORDS];
+    // индексы: 13=rbx, 17=rip, 18=cs, 19=rflags, 20=rsp, 21=ss
+    ctx[13] = ABI_VERSION;
+    ctx[17] = PROG_ADDR;
+    ctx[18] = 0x23;
+    ctx[19] = 0x02;
+    ctx[20] = USER_STACK_TOP;
+    ctx[21] = 0x1B;
+    ctx
+}
+
+/// Запуск ДВУХ программ с собственными адресными пространствами
+/// (18б). P1 стартует сразу (enter_user под CR3 P1), P2 - Ready с
+/// синтетическим контекстом: планировщик даст ему CPU при первом
+/// yield P1 или после её выхода/падения. Возвращает (pid1, pid2,
+/// результат ПОСЛЕДНЕГО завершившегося); результаты обоих читайте
+/// из таблицы (procs::state_at/exit_code_at) - main печатает по PCB.
+/// Аргументы - личные (слот 14 читает из PCB текущего процесса).
+/// Фреймы и таблицы пары возвращаются в стеки свободных после
+/// завершения ОБЕИХ (enter_user вернулся = живых нет).
+pub unsafe fn launch_multi(
+    n1: &[u8],
+    b1: &[u8],
+    a1: &[u8],
+    n2: &[u8],
+    b2: &[u8],
+    a2: &[u8],
+) -> (u32, u32, LaunchResult) {
+    unsafe {
+        for b in [b1, b2] {
+            if b.is_empty() || b.len() as u64 > PROG_MAX {
+                return (0, 0, LaunchResult::NotLoaded("razmer"));
+            }
+        }
+        let pid1 = procs::spawn(n1, 0);
+        if pid1 == 0 {
+            return (0, 0, LaunchResult::NotLoaded("tablica polna"));
+        }
+        let pid2 = procs::spawn(n2, 0);
+        if pid2 == 0 {
+            procs::finish(pid1, false, 0);
+            return (pid1, 0, LaunchResult::NotLoaded("tablica polna"));
+        }
+        let s1 = procs::slot_by_pid(pid1).unwrap_or(0);
+        let s2 = procs::slot_by_pid(pid2).unwrap_or(0);
+        let f1 = alloc_user_frame();
+        let f2 = alloc_user_frame();
+        if f1 == 0 || f2 == 0 {
+            free_pair(f1, 0, f2, 0);
+            procs::finish(pid1, false, 0);
+            procs::finish(pid2, false, 0);
+            return (pid1, pid2, LaunchResult::NotLoaded("pamyat"));
+        }
+        let t1 = build_proc_table(f1);
+        let t2 = build_proc_table(f2);
+        if t1 == 0 || t2 == 0 {
+            free_pair(f1, t1, f2, t2);
+            procs::finish(pid1, false, 0);
+            procs::finish(pid2, false, 0);
+            return (pid1, pid2, LaunchResult::NotLoaded("tablicy"));
+        }
+        procs::set_frame(s1, f1);
+        procs::set_frame(s2, f2);
+        procs::set_cr3(s1, t1);
+        procs::set_cr3(s2, t2);
+        // контент программ - каждый в СВОЙ фрейм (под своим CR3)
+        write_cr3(t1);
+        copy_prog_under(b1);
+        write_cr3(t2);
+        copy_prog_under(b2);
+        // личные аргументы (пока CURRENT=pid2 - пишем по слотам напрямую)
+        procs::set_args_at(s1, a1);
+        procs::set_args_at(s2, a2);
+        // P2 - Ready с синтетическим контекстом (ещё не стартовал)
+        procs::set_ctx(s2, &synthetic_ctx());
+        procs::set_state(s2, procs::PState::Ready);
+        // CURRENT и Run - у стартующего P1
+        procs::make_current(s1);
+        procs::set_state(s1, procs::PState::Run);
+        // сброс статусов результата предыдущего запуска
+        R_EXITED = false;
+        R_KILLED = false;
+        R_CODE = 0;
+        R_VECTOR = 0;
+        R_ERR = 0;
+        R_RIP = 0;
+        R_SLOT = 0;
+        R_ADDR = 0;
+        // старт P1 под его CR3 (iretq в кольцо 3)
+        write_cr3(t1);
         enter_user(PROG_ADDR, USER_STACK_TOP, ABI_VERSION);
-        collect_result()
+        let r = collect_result();
+        // оба процесса мертвы: вернуть фреймы и таблицы в стеки
+        free_pair(f1, t1, f2, t2);
+        (pid1, pid2, r)
     }
 }
 
@@ -1138,15 +1575,10 @@ pub extern "C-unwind" fn intr_entry(f: *mut Frame) {
             return;
         }
         if fr.cs & 3 != 0 {
-            // падение ring 3: убить программу, вернуться в ядро
-            R_EXITED = false;
-            R_KILLED = false;
-            R_VECTOR = fr.vector;
-            R_ERR = fr.err;
-            R_RIP = fr.rip;
-            R_SLOT = 0;
-            R_ADDR = 0;
-            leave_task();
+            // падение ring 3: 18б - живым соседям CPU, последнему -
+            // return_to_kernel (статики - для collect_result)
+            task_exit(fr, false, 0, 0, 0, fr.vector, fr.err);
+            return;
         }
         // падение ЯДРА: дамп и стоп (IF=0; отладка - по дампу)
         let msg = format!(
@@ -1222,6 +1654,14 @@ pub fn init_protection() -> bool {
                     if pde & 1 != 0 {
                         pd.add(1).write_volatile(pde | 0x04);
                     }
+                    // 18б: запомнить таблицы ядра - launch_multi копирует
+                    // их для каждого процесса (identity + свой PD[1]).
+                    // Адреса по маске: e0 = содержимое PML4[0] (адрес
+                    // PDPT), e1 = содержимое PDPT[0] (адрес PD).
+                    K_CR3 = cr3;
+                    K_PML4 = cr3;
+                    K_PDPT = e0 & 0x000F_FFFF_FFFF_F000;
+                    K_PD = e1 & 0x000F_FFFF_FFFF_F000;
                     core::arch::asm!(
                         "mov {t}, cr3",
                         "mov cr3, {t}",
@@ -1304,6 +1744,14 @@ core::arch::global_asm! {
     ".section .text",
     ".globl asm_start",
     "asm_start:",
+    // 18б, ИСПРАВЛЕНИЕ: НЕ релоцировать! Ядро собрано не-PIC: LLVM
+    // ставит АБСОЛЮТНЫЕ ссылки на статики/.rodata (mov rdi, imm32
+    // по адресам линковки 0x20xxxx). Копия образа на 0x100000
+    // рассыпается (проверено на железе: копия стартовала, диагностика
+    // A/B горела, ядро висело до первой печати). Ядро живёт на
+    // 0x200000 как раньше; изоляция ring 3 - пейджингом процессов
+    // (build_proc_table: образ ядра supervisor-identity в каждой
+    // таблице, программа с 0x300000 на личных страницах U/S).
     // 17d.1: .bss НЕ входит в плоский образ (objcopy -O binary кладёт
     // только секции с содержимым), а stage2 про него не знает - все
     // "нулевые" статики стартуют с МУСОРА из RAM. У ring3 это дало

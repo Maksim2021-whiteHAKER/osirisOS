@@ -251,6 +251,25 @@ run([NASM, "-f", "bin", ring3_src,
     cwd=os.path.dirname(ring3_src), label="ring3.asm")
 print("  ring3.bin -> fsroot (from " + ring3_src + ")")
 
+dvoe_src = None
+for d in (SCRIPT_DIR, mroot, bootroot, os.path.dirname(bootroot)):
+    p = os.path.join(d, "boot\\dvoe.asm")
+    if os.path.exists(p):
+        dvoe_src = p
+        break
+if dvoe_src is None:
+    up = walk_up(SCRIPT_DIR, ["dvoe.asm"])
+    if up:
+        dvoe_src = os.path.join(up, "dvoe.asm")
+if dvoe_src is None:
+    die("dvoe.asm not found (looked next to makehdd.py, next to "
+        "mkofs.py, in the bootloader folder and above). Stages 17a/"
+        "17b need it: nasm -f bin dvoe.asm -o fsroot\\dvoe.bin")
+run([NASM, "-f", "bin", dvoe_src,
+     "-o", os.path.join(fsroot, "dvoe.bin")],
+    cwd=os.path.dirname(dvoe_src), label="dvoe.asm")
+print("  dvoe.bin -> fsroot (from " + dvoe_src + ")")
+
 run([sys.executable, mkofs, IMG, fsroot, "--demo"], label="mkofs")
 data = open(IMG, "rb").read(16 * 512 + 16)
 sig = struct.unpack_from("<H", data, 510)[0]
