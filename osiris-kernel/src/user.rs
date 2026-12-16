@@ -1,8 +1,13 @@
 // osiris-kernel/src/user.rs
 // ============================================================
-// user.rs - ring 3 + ABI v3, этап 17a.
+// user.rs - ring 3 + ABI v6, этап 18в.
 // Первая настоящая защита ядра: пользовательские программы
 // исполняются в КОЛЬЦЕ 3 и общаются с ядром через гейт INT 0x30.
+// 18в: ВЫТЕСНЯЮЩАЯ многозадачность - таймер PIT (IRQ0, remap PIC
+// на 0x20) тикает 100 Гц; из ring 3 тик ВЫТЕСНЯЕТ процесс
+// (round-robin, тот же механизм переключения, что у yield),
+// из ring 0 - только EOI + счётчик тиков (никаких гонок на
+// PCB/экране: обработчик в ядре ничего не трогает).
 //
 // Почему так (в наследство от старой линии этапов 12-14):
 //   - там программа работала в ring 0 на СТЕКЕ ЯДРА и могла
@@ -100,7 +105,7 @@ pub const S_OFS_READ: u64 = 5; // (RBX=name, RCX=buf, RDX=max) -> size/-1/-2/-3
 pub const S_OFS_WRITE: u64 = 6; // (RBX=name, RCX=text) -> size/-1
 pub const S_OFS_DELETE: u64 = 7; // (RBX=name) -> size/-1
 pub const S_OFS_FREE: u64 = 8; // () -> свободных блоков
-pub const S_UPTIME: u64 = 9; // () -> 0 (таймера в ядре нет)
+pub const S_UPTIME: u64 = 9; // () -> тики PIT (~10 мс/тик, 18в)
 pub const S_READ_KEY: u64 = 10; // () -> контракт kbd_read_key
 pub const S_SET_CURSOR: u64 = 11; // (RBX=pos 0..1999) - но не выше стартовой позиции программы
 pub const S_CLEAR: u64 = 12; // ()
@@ -111,6 +116,11 @@ pub const S_YIELD: u64 = 16; // () -> 0; уступить CPU следующем
 
 /// Вектор syscall-гейта.
 pub const VEC_SYSCALL: u64 = 0x30;
+
+/// Вектор таймера (IRQ0 после remap PIC: master -> 0x20..0x27).
+pub const VEC_TIMER: u64 = 32;
+/// Частота PIT (Гц): квант планировщика ~10 мс.
+pub const PIT_HZ: u32 = 100;
 
 /// Пределы строк ABI:
 pub const CAP_PRINT: u64 = 256; // print_*: длиннее - обрезка
@@ -358,17 +368,20 @@ fn set_desc_bytes(buf: &mut [u8; 10], base: u64, limit: u16) {
 }
 
 /// Заполняет IDT по таблице хендлеров:
-/// table[0..31] - исключения, table[32] - generic, table[33] - syscall.
+/// table[0..31] - исключения, table[32] - таймер IRQ0 (18в),
+/// table[33] - generic, table[34] - syscall.
 /// У вектора 8 (DF) - IST1, у 0x30 - DPL3.
-pub fn fill_idt(table: &[usize; 34]) {
+pub fn fill_idt(table: &[usize; 35]) {
     unsafe {
         for i in 0..IDT_LEN {
             let (handler, flags, ist) = if (i as u64) == VEC_SYSCALL {
-                (table[33], 0xEEu8, 0u8) // P=1, DPL=3, interrupt gate
+                (table[34], 0xEEu8, 0u8) // P=1, DPL=3, interrupt gate
+            } else if (i as u64) == VEC_TIMER {
+                (table[32], 0x8Eu8, 0) // P=1, DPL=0 (только ring 0)
             } else if i < 32 {
                 (table[i], 0x8Eu8, if i == 8 { 1 } else { 0 })
             } else {
-                (table[32], 0x8Eu8, 0)
+                (table[33], 0x8Eu8, 0)
             };
             IDT[i] = encode_idt(handler as u64, SEL_KCODE, flags, ist);
         }
@@ -404,6 +417,8 @@ pub fn tables_sane() -> bool {
         let idt_ok = IDT[48].flags == 0xEE
             && IDT[48].sel == SEL_KCODE
             && IDT[48].ist == 0
+            && IDT[32].flags == 0x8E // 18в: таймер IRQ0
+            && IDT[32].ist == 0
             && IDT[8].ist == 1
             && IDT[8].flags == 0x8E
             && IDT[0].flags == 0x8E
@@ -687,7 +702,7 @@ unsafe fn slot_result(fr: &mut Frame) -> u64 {
         S_OFS_WRITE => return slot_ofs_write(a, b) as u64,
         S_OFS_DELETE => return slot_ofs_delete(a) as u64,
         S_OFS_FREE => return (ofs::super_total_blocks() - ofs::bitmap_used()) as u64,
-        S_UPTIME => return 0, // таймера в ядре нет (IF=0, polling)
+        S_UPTIME => return timer_ticks(),
         S_READ_KEY => return kbd::kbd_read_key() as i64 as u64,
         S_SET_CURSOR => {
             let pos = if a > 1999 { 1999 } else { a as usize };
@@ -1079,7 +1094,9 @@ unsafe fn copy_page(dst: u64, src: u64) {
 }
 
 /// Синтетический контекст первого запуска (как контракт enter_user):
-/// RBX = версия ABI, rip = PROG_ADDR, cs/ss = user, rflags = IF=0,
+/// RBX = версия ABI, rip = PROG_ADDR, cs/ss = user, rflags = IF=1
+/// (18в: процессы живут с включёнными прерываниями - их вытесняет
+/// таймер; ядро после выхода из ring 3 опять IF=0 - interrupt gate),
 /// rsp = верх стека юзера. Порядок полей = Frame.
 fn synthetic_ctx() -> [u64; procs::CTX_WORDS] {
     let mut ctx = [0u64; procs::CTX_WORDS];
@@ -1087,7 +1104,7 @@ fn synthetic_ctx() -> [u64; procs::CTX_WORDS] {
     ctx[13] = ABI_VERSION;
     ctx[17] = PROG_ADDR;
     ctx[18] = 0x23;
-    ctx[19] = 0x02;
+    ctx[19] = 0x202;
     ctx[20] = USER_STACK_TOP;
     ctx[21] = 0x1B;
     ctx
@@ -1196,7 +1213,7 @@ mod lowlevel {
 .global vec_8, vec_9, vec_10, vec_11, vec_12, vec_13, vec_14, vec_15
 .global vec_16, vec_17, vec_18, vec_19, vec_20, vec_21, vec_22, vec_23
 .global vec_24, vec_25, vec_26, vec_27, vec_28, vec_29, vec_30, vec_31
-.global vec_unknown, vec_syscall
+.global vec_32, vec_unknown, vec_syscall
 vec_0:
     push 0
     push 0
@@ -1317,6 +1334,11 @@ vec_31:
     push 0
     push 31
     jmp isr_common
+// 18в: IRQ0 - таймер (PIC remap на 0x20). Без errcode: push 0.
+vec_32:
+    push 0
+    push 32
+    jmp isr_common
 vec_unknown:
     push 0
     push 255
@@ -1393,7 +1415,7 @@ enter_user:
     sub rsp, 40
     mov [rsp], rdi          // rip
     mov word ptr [rsp+8], 0x23  // cs = 0x20 | RPL3
-    mov qword ptr [rsp+16], 0x02 // rflags: IF=0 (прерываний нет)
+    mov qword ptr [rsp+16], 0x202 // rflags: IF=1 (18в - вытеснение)
     mov [rsp+24], rsi       // rsp юзера
     mov word ptr [rsp+32], 0x1B // ss
     mov r8, rdx
@@ -1497,6 +1519,7 @@ load_idt_asm:
         fn vec_29();
         fn vec_30();
         fn vec_31();
+        fn vec_32();
         fn vec_unknown();
         fn vec_syscall();
         pub fn enter_user(rip: u64, rsp: u64, version: u64);
@@ -1507,8 +1530,9 @@ load_idt_asm:
 
     /// Таблица хендлеров для fill_idt (адреса stub'ов; строится в
     /// рантайме - cast fn->usize в const eval запрещён):
-    /// 0..31 - исключения, 32 - generic, 33 - syscall.
-    pub fn vec_table() -> [usize; 34] {
+    /// 0..31 - исключения, 32 - таймер IRQ0 (18в), 33 - generic,
+    /// 34 - syscall.
+    pub fn vec_table() -> [usize; 35] {
         fn fa(f: unsafe extern "C" fn()) -> usize {
             f as usize
         }
@@ -1545,6 +1569,7 @@ load_idt_asm:
             fa(vec_29),
             fa(vec_30),
             fa(vec_31),
+            fa(vec_32),
             fa(vec_unknown),
             fa(vec_syscall),
         ]
@@ -1554,8 +1579,8 @@ load_idt_asm:
 #[cfg(target_os = "linux")]
 mod lowlevel {
     /// Host: таблица заглушек (fill_idt/tables_sane тестируются чисто).
-    pub fn vec_table() -> [usize; 34] {
-        [0; 34]
+    pub fn vec_table() -> [usize; 35] {
+        [0; 35]
     }
 }
 
@@ -1572,6 +1597,10 @@ pub extern "C-unwind" fn intr_entry(f: *mut Frame) {
         let fr = &mut *f;
         if fr.vector == VEC_SYSCALL {
             abi_dispatch(fr); // вернётся в ring 3 (или leave_task)
+            return;
+        }
+        if fr.vector == VEC_TIMER {
+            timer_tick(fr); // EOI + тик; вытеснение - только из ring 3
             return;
         }
         if fr.cs & 3 != 0 {
@@ -1594,6 +1623,114 @@ pub extern "C-unwind" fn intr_entry(f: *mut Frame) {
             core::arch::asm!("hlt", options(nomem, nostack));
         }
     }
+}
+
+// ---------- 18в: таймер и вытесняющий планировщик ----------
+
+/// Тики PIT с момента init_timer (10 мс каждый); читается слотом 9
+/// (S_UPTIME) и boot-тестом.
+static mut TICKS: u64 = 0;
+
+pub fn timer_ticks() -> u64 {
+    unsafe { core::ptr::addr_of!(TICKS).read_volatile() }
+}
+
+#[inline]
+unsafe fn outb(port: u16, v: u8) {
+    core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack));
+}
+
+#[inline]
+unsafe fn inb(port: u16) -> u8 {
+    let v: u8;
+    core::arch::asm!("in al, dx", in("dx") port, lateout("al") v, options(nomem, nostack));
+    v
+}
+
+/// Тик таймера (вектор 32): EOI контроллеру, инкремент счётчика.
+/// Из ring 3 - ВЫТЕСНЕНИЕ: контекст текущего в PCB, Ready-соседу -
+/// CPU (тот же механизм, что у yield; отличий два - никакой семантики
+/// syscall'а: rax у соседа остаётся его собственным, и отсутствие
+/// холостой ветки быть не может - current_slot существует, раз тик
+/// пришёл из ring 3 под CURRENT_PID). Из ring 0 (IF=1 в ядре!) -
+/// ТОЛЬКО EOI и счётчик: обработчик не трогает ни PCB, ни экран,
+/// ни ATA - вложенные прерывания безопасны, гонок нет.
+unsafe fn timer_tick(fr: &mut Frame) {
+    unsafe {
+        outb(0x20, 0x20); // EOI master
+        core::ptr::addr_of_mut!(TICKS).write_volatile(TICKS.wrapping_add(1));
+        if fr.cs & 3 == 0 {
+            return; // прерывание в ядре - не вытесняем
+        }
+        let cur = match procs::current_slot() {
+            Some(i) => i,
+            None => return, //CURRENT_PID умер между гейтом и сюда - холостой
+        };
+        save_ctx_from(fr, cur);
+        match procs::pick_next(cur) {
+            Some(nx) => {
+                procs::switch_to(cur, nx); // cur Run->Ready, nx Ready->Run
+                load_ctx_into(fr, nx);
+                write_cr3(procs::cr3_at(nx));
+            }
+            None => {
+                // соседей нет: продолжаем текущий (контекст вернём как был)
+                load_ctx_into(fr, cur);
+            }
+        }
+    }
+}
+
+/// Инициализация таймера 18в: remap PIC (master IRQ0-7 -> 0x20-0x27,
+/// slave -> 0x28-0x2F; иначе IRQ0 приходит вектором 8 - #DF!), маска
+/// "только IRQ0" (клавиатура и ATA по-прежнему опрашиваются polling'ом),
+/// PIT канал 0, режим 2, 100 Гц, и ВКЛЮЧЕНИЕ ПРЕРЫВАНИЙ (sti).
+/// IF=1 остаётся навсегда: тики приходят и в ядро (там только EOI),
+/// процессы в ring 3 вытесняются. Самопроверка: маска читается назад,
+/// первый тик приходит за спин-ожидание (< 50 мс при 100 Гц).
+#[cfg(not(target_os = "linux"))]
+pub fn init_timer() -> bool {
+    unsafe {
+        const PIT_DIV: u16 = 11932; // 1193182/100
+        // ICW1: каскад, нужен ICW4
+        outb(0x20, 0x11);
+        outb(0xA0, 0x11);
+        // ICW2: базы векторов (это и есть remap: без него IRQ0 = вектор 8)
+        outb(0x21, 0x20);
+        outb(0xA1, 0x28);
+        // ICW3: slave на линии IRQ2; slave - идентификатор 2
+        outb(0x21, 0x04);
+        outb(0xA1, 0x02);
+        // ICW4: режим 8086
+        outb(0x21, 0x01);
+        outb(0xA1, 0x01);
+        // маски: открыт ТОЛЬКО IRQ0 (bit0=0); клавиатура/ATA - polling
+        outb(0x21, 0xFE);
+        outb(0xA1, 0xFF);
+        if inb(0x21) != 0xFE {
+            return false; // маска не прочиталась назад - портов нет
+        }
+        // PIT канал 0: ло/хи байт, режим 2 (rate generator)
+        outb(0x43, 0x34);
+        outb(0x40, (PIT_DIV & 0xFF) as u8);
+        outb(0x40, (PIT_DIV >> 8) as u8);
+        // IF=1 - с этого момента таймер живёт всегда
+        core::arch::asm!("sti", options(nomem, nostack));
+        // самопроверка: тик придёт за < 50 мс (50 млн простых итераций)
+        let t0 = timer_ticks();
+        let mut spins: u64 = 0;
+        while timer_ticks() == t0 && spins < 50_000_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        timer_ticks() > t0
+    }
+}
+
+/// Host: таймер не существует (QEMU-песочница не грузит ядро).
+#[cfg(target_os = "linux")]
+pub fn init_timer() -> bool {
+    false
 }
 
 // ---------- инициализация защиты ----------

@@ -1,6 +1,13 @@
-// osiris-kernel/src/main.rs - этап 18б: yield + два процесса (CR3).
-// На 18a (таблица процессов, PID, ps) добавлена кооперативная
-// многозадачность. ЯДРО ОСТАЁТСЯ НА 0x200000 (не-PIC: абсолютные
+// osiris-kernel/src/main.rs - этап 18в: вытесняющая многозадачность.
+// На 18б (кооперативный yield + личные CR3) добавлен ТАЙМЕР:
+// remap PIC (IRQ0 -> вектор 0x20), PIT канал 0 на 100 Гц, IF=1
+// (инициализируется ДО всех тестов - тики идут и в ядро, где
+// обработчик только EOI + счётчик, никаких гонок на PCB/экране).
+// Процессы в ring 3 живут с IF=1 (enter_user / synthetic_ctx:
+// rflags = 0x202) и вытесняются тиком: контекст в PCB, Ready-сосед
+// получает CPU (тот же механизм, что у yield, без семантики
+// syscall'а). Слот 9 S_UPTIME теперь возвращает тики (~10 мс).
+// ЯДРО ОСТАЁТСЯ НА 0x200000 (не-PIC: абсолютные
 // ссылки не позволяют байтовую релокацию - проверено, копия на
 // 0x100000 вешала ядро до первой печати); изоляция ring 3 -
 // ПАЙДЖИНГОМ ПРОЦЕССОВ: КАЖДЫЙ запуск (и одиночный run, и run A B)
@@ -32,7 +39,10 @@
 //   18a: protsessy 3/3 OK (tablica, pid, perepolnenie)
 //   [18b] t1..t3 (dvoe.bin: yield, изоляция смерти, холостой yield)
 //   18b: mnohozadachnost 3/3 OK (yield, cr3, izolyaciya)
-//   18b: obolochka gotova (help - komandy, ps - processy)
+//   [18v] t1 (spin.bin без yield: доживает при вытеснении),
+//         t2 (spin+spin: round-robin IRQ0), t3 (spin+dvoe: смесь)
+//   18v: vytesnenie 3/3 OK (pit, irq0, kvant)
+//   18v: obolochka gotova (help - komandy, ps - processy)
 //   osiris> _
 //
 // ВАЖНО: диск теперь живой (16d) - привет.txt меняется редактором,
@@ -1130,6 +1140,91 @@ fn proc_failed(pid: u32) -> bool {
     }
 }
 
+// ---------- вытесняющая многозадачность (18в) ----------
+
+const NAME_SPIN: &str = "spin.bin";
+
+/// t1: один spin.bin - программа крутится БЕЗ yield (между кругами
+/// чистый busy-loop, единственные INT 0x30 - печать): дойти до
+/// выхода она может только если таймер вытесняет и возвращает ей
+/// CPU; проверяем код 5 и рост счётчика тиков за время запуска.
+/// t2: spin + spin - оба доживают до выхода при взаимном вытеснении
+/// (round-robin по IRQ0). t3: spin + dvoe.bin - смесь вытесняемого
+/// и кооперативного (yield) процессов, оба до конца. spin.bin нет
+/// в ОФС - все три пропускаются (не FAIL).
+fn tests_18v() -> bool {
+    let bytes = match unsafe { read_ofs_file(NAME_SPIN.as_bytes()) } {
+        Some(b) => b,
+        None => {
+            kputs_c(
+                "[18v] spin.bin net v OFS - propusk (nasm spin.asm, mkofs fsroot)\n",
+                ATTR_DEF,
+            );
+            return true;
+        }
+    };
+    let mut ok = true;
+
+    // t1: один spin.bin - доживает только при вытеснении
+    kputs_c("[18v] t1: spin.bin (bez yield, vytesnenie)... ", ATTR_DEF);
+    let t0 = user::timer_ticks();
+    let (pid1, r1) = unsafe { run_pid(NAME_SPIN.as_bytes(), &bytes, b"") };
+    let t1 = pid1 != 0
+        && matches!(r1, user::LaunchResult::Exited(5))
+        && user::timer_ticks() > t0;
+    kputs_c(if t1 { "OK\n" } else { "FAIL\n" }, if t1 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t1;
+
+    // t2: spin + spin - взаимное вытеснение, оба доходят до выхода
+    kputs_c("[18v] t2: spin.bin + spin.bin (round-robin irq0)... ", ATTR_DEF);
+    let t0 = user::timer_ticks();
+    let b2 = bytes.clone();
+    let (pid2, pid3, _) = unsafe {
+        user::launch_multi(
+            NAME_SPIN.as_bytes(),
+            &bytes,
+            b"",
+            NAME_SPIN.as_bytes(),
+            &b2,
+            b"",
+        )
+    };
+    let t2 = pid2 != 0
+        && pid3 != 0
+        && proc_exited(pid2, 5)
+        && proc_exited(pid3, 5)
+        && user::timer_ticks() > t0;
+    kputs_c(if t2 { "OK\n" } else { "FAIL\n" }, if t2 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t2;
+
+    // t3: вытесняемый (spin) + кооперативный (dvoe, yield) - оба до конца
+    kputs_c("[18v] t3: spin.bin + dvoe.bin (smes' yield i irq0)... ", ATTR_DEF);
+    let dvoe = match unsafe { read_ofs_file(NAME_DVOE.as_bytes()) } {
+        Some(b) => b,
+        None => {
+            kputs_c("dvoe.bin ne chitayetsya - FAIL\n", ATTR_ERR);
+            return false;
+        }
+    };
+    let (pid4, pid5, _) = unsafe {
+        user::launch_multi(
+            NAME_SPIN.as_bytes(),
+            &bytes,
+            b"",
+            NAME_DVOE.as_bytes(),
+            &dvoe,
+            b"",
+        )
+    };
+    let t3 = pid4 != 0 && pid5 != 0 && proc_exited(pid4, 5) && proc_exited(pid5, 5);
+    kputs_c(if t3 { "OK\n" } else { "FAIL\n" }, if t3 { ATTR_OK } else { ATTR_ERR });
+    ok = ok && t3;
+
+    ok
+}
+
+// ---------- 18б: кооперативная многозадачность ----------
+
 /// t1: две копии dvoe.bin - yield чередует процессы, обе доходят до
 /// выхода с кодом 5. t2: dvoe.bin + привет.txt - привет.txt падает
 /// сразу (данные как код, #UD), dvoe доживает до выхода: изоляция
@@ -1897,8 +1992,8 @@ fn cmd_ps() {
 }
 
 fn cmd_ver() {
-    kputs_utf8("OSIRIS 64-bit, этап 18б: yield и два процесса (CR3)\n");
-    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v6 17a/18б\n");
+    kputs_utf8("OSIRIS 64-bit, этап 18в: вытесняющая многозадачность (PIT/IRQ0)\n");
+    kputs_utf8("куча 15c, ATA-PIO 16a, ОФС 16b-16d, ring 3 + ABI v6 17a, yield 18б, IRQ0 18в\n");
 }
 
 /// Исполнение одной команды (cmd в нижнем регистре, до 8 байт).
@@ -1928,7 +2023,8 @@ fn exec(line: &[u8]) {
 /// Оболочка вместо финального hlt: промпт возвращается после каждой
 /// команды - в том числе после запусков ring 3 и редактора.
 fn shell() -> ! {
-    kputs_c("18b: obolochka gotova (help - komandy, ps - processy)\n", ATTR_OK);
+    kputs_utf8("18в: Оболочка готова (help - команды, ps - процессы)\n");
+    kputs_c(" ", ATTR_OK);
     let mut line = [0u8; LINE_CAP];
     loop {
         clr_eol(); // 17c: промпт всегда на чистой строке экрана
@@ -1970,6 +2066,20 @@ pub extern "C" fn _start() -> ! {
         clear: api_clear,
         fault: api_fault,
     });
+
+    // --- 18в t1: таймер (remap PIC, PIT 100 Гц, sti). С этого места
+    // IF=1 навсегда: тики приходят и в ядро (обработчик - только EOI
+    // + счётчик), процессы в ring 3 вытесняются по кванту ---
+    let oktimer = user::init_timer();
+    kputs_c("[18v] t1: ", if oktimer { ATTR_OK } else { ATTR_ERR });
+    kputs_c(
+        if oktimer {
+            "PIT 100 Gc + IRQ0: remap, maska, sti - tik prishel OK\n"
+        } else {
+            "PIT+IRQ0 FAIL\n"
+        },
+        if oktimer { ATTR_OK } else { ATTR_ERR },
+    );
 
     // --- 17a t1: GDT/TSS/IDT - ДО всех тестов: любое падение ядра
     // теперь дамп, а не перезагрузка ---
@@ -2051,6 +2161,14 @@ pub extern "C" fn _start() -> ! {
     kputs_c(
         if ok18b { "18b: mnohozadachnost 3/3 OK (yield, cr3, izolyaciya)\n" } else { "18b: FAIL - sm. stroki vyshe\n" },
         if ok18b { ATTR_OK } else { ATTR_ERR },
+    );
+
+    // --- 18в: вытесняющая многозадачность (нужен spin.bin в ОФС;
+    //     нет - пропускается) ---
+    let ok18v = tests_18v();
+    kputs_c(
+        if ok18v { "18v: vytesnenie 3/3 OK (pit, irq0, kvant)\n" } else { "18v: FAIL - sm. stroki vyshe\n" },
+        if ok18v { ATTR_OK } else { ATTR_ERR },
     );
 
     // --- 17b: оболочка вместо финального экрана (hlt): редактор
